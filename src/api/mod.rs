@@ -859,9 +859,14 @@ impl Kernel {
         Ok(text)
     }
 
-    /// Shut the whole system down.
-    pub fn api_exit(&mut self) {
-        self.quit = true;
+    /// End this app.
+    ///
+    /// It used to stop the whole system, with no permission check -- which made the
+    /// `power` permission a formality, since any package could shut RetrOS down by
+    /// calling the older name. `exit` now means what it means in every other system:
+    /// this program is done. `shutdown()`, behind `power`, stops the machine.
+    pub fn api_exit(&mut self, app: AppId) {
+        self.request_close(app);
     }
 
     /// Write a line to the host's stderr, tagged with the package id.

@@ -646,7 +646,7 @@ mod retros_module {
 
     #[pyfunction]
     fn exit(vm: &VirtualMachine) -> PyResult<()> {
-        write(|k, _| k.api_exit()).ok_or_else(|| detached(vm))
+        write(|k, app| k.api_exit(app)).ok_or_else(|| detached(vm))
     }
 
     #[pyfunction]

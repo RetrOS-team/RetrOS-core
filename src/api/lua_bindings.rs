@@ -298,7 +298,7 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
     }
     get!("args", |k, | k.api_args(app));
     get!("package_id", |k, | k.api_package_id(app));
-    get_mut!("exit", |k, | k.api_exit());
+    get_mut!("exit", |k, | k.api_exit(app));
     get!("log", |k, message: String| k.api_log(app, &message));
 
     // ---- settings

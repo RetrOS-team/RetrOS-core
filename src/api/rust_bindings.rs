@@ -808,7 +808,8 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         },
     )?;
     linker.func_wrap("retros", "exit", |caller: Caller<'_, HostCtx>| {
-        caller.data().kernel.borrow_mut().api_exit();
+        let app = caller.data().app;
+        caller.data().kernel.borrow_mut().api_exit(app);
     })?;
     linker.func_wrap(
         "retros",
