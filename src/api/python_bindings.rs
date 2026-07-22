@@ -301,6 +301,87 @@ mod retros_module {
         write(|k, app| k.api_close(app)).ok_or_else(|| detached(vm))
     }
 
+    #[pyfunction]
+    fn move_window(x: i32, y: i32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_move(app, x, y))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn set_window_state(state: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_set_window_state(app, &state))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn window_state(vm: &VirtualMachine) -> PyResult<String> {
+        read(|k, app| k.api_window_state(app).map(String::from))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn work_area(vm: &VirtualMachine) -> PyResult<(i32, i32, u32, u32)> {
+        read(|k, _| k.api_work_area()).ok_or_else(|| detached(vm))
+    }
+
+    // --------------------------------------------------- direct to screen --
+    //
+    // All of these need `permissions.direct_screen`.
+
+    #[pyfunction]
+    fn screen_pixel(x: i32, y: i32, color: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_screen_pixel(app, x, y, color))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn screen_rect(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        filled: rustpython_vm::function::OptionalArg<bool>,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let filled = filled.unwrap_or(true);
+        write(|k, app| k.api_screen_rect(app, x, y, w, h, color, filled))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn screen_line(
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        write(|k, app| k.api_screen_line(app, x0, y0, x1, y1, color))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn screen_text(x: i32, y: i32, text: String, color: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_screen_text(app, x, y, &text, color))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn screen_sprite(sprite: u32, x: i32, y: i32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_screen_sprite(app, sprite, x, y))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
     // -------------------------------------------------------- filesystem --
 
     #[pyfunction]
@@ -358,6 +439,43 @@ mod retros_module {
     #[pyfunction]
     fn fs_exists(path: String, vm: &VirtualMachine) -> PyResult<bool> {
         read(|k, app| k.api_fs_exists(app, &path)).ok_or_else(|| detached(vm))
+    }
+
+    #[pyfunction]
+    fn fs_mkdir(path: String, vm: &VirtualMachine) -> PyResult<()> {
+        read(|k, app| k.api_fs_mkdir(app, &path))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn fs_rename(from: String, to: String, vm: &VirtualMachine) -> PyResult<()> {
+        read(|k, app| k.api_fs_rename(app, &from, &to))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn fs_copy(from: String, to: String, vm: &VirtualMachine) -> PyResult<()> {
+        read(|k, app| k.api_fs_copy(app, &from, &to))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    /// `None` rather than an exception when the path is not there: "does it exist, and if
+    /// so what is it" is one question and should take one call.
+    #[pyfunction]
+    fn fs_stat(path: String, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
+        let found = read(|k, app| k.api_fs_stat(app, &path))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))?;
+        let Some(e) = found else { return Ok(None) };
+        let dict = vm.ctx.new_dict();
+        dict.set_item("name", vm.ctx.new_str(e.name).into(), vm)?;
+        dict.set_item("is_dir", vm.ctx.new_bool(e.is_dir).into(), vm)?;
+        dict.set_item("size", vm.ctx.new_int(e.size).into(), vm)?;
+        dict.set_item("modified", vm.ctx.new_int(e.modified).into(), vm)?;
+        Ok(Some(dict.into()))
     }
 
     // ------------------------------------------------------------ memory --
@@ -457,6 +575,113 @@ mod retros_module {
         read(|k, app| k.api_log(app, &message)).ok_or_else(|| detached(vm))
     }
 
+    // ---------------------------------------------------------- settings --
+
+    #[pyfunction]
+    fn setting(key: String, vm: &VirtualMachine) -> PyResult<String> {
+        write(|k, app| k.api_setting(app, &key))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    /// Returns the value as stored, which the schema may have clamped or normalised.
+    #[pyfunction]
+    fn setting_set(key: String, value: String, vm: &VirtualMachine) -> PyResult<String> {
+        write(|k, app| k.api_setting_set(app, &key, &value))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn settings_get(package: String, key: String, vm: &VirtualMachine) -> PyResult<String> {
+        write(|k, _| k.api_settings_get(&package, &key))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn settings_set(
+        package: String,
+        key: String,
+        value: String,
+        vm: &VirtualMachine,
+    ) -> PyResult<String> {
+        write(|k, app| k.api_settings_set(app, &package, &key, &value))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn settings_pages(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let pages = read(|k, _| k.api_settings_pages()).ok_or_else(|| detached(vm))?;
+        pages
+            .into_iter()
+            .map(|p| {
+                let dict = vm.ctx.new_dict();
+                dict.set_item("package", vm.ctx.new_str(p.package).into(), vm)?;
+                dict.set_item("title", vm.ctx.new_str(p.title).into(), vm)?;
+                dict.set_item("category", vm.ctx.new_str(p.category).into(), vm)?;
+                dict.set_item("parent", vm.ctx.new_str(p.parent).into(), vm)?;
+                dict.set_item("option_count", vm.ctx.new_int(p.option_count).into(), vm)?;
+                Ok(dict.into())
+            })
+            .collect()
+    }
+
+    #[pyfunction]
+    fn settings_options(package: String, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let options = write(|k, _| k.api_settings_options(&package))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))?;
+        options
+            .into_iter()
+            .map(|o| {
+                let dict = vm.ctx.new_dict();
+                dict.set_item("key", vm.ctx.new_str(o.key).into(), vm)?;
+                dict.set_item("label", vm.ctx.new_str(o.label).into(), vm)?;
+                dict.set_item("type", vm.ctx.new_str(o.kind).into(), vm)?;
+                dict.set_item("value", vm.ctx.new_str(o.value).into(), vm)?;
+                dict.set_item("default", vm.ctx.new_str(o.default).into(), vm)?;
+                dict.set_item("help", vm.ctx.new_str(o.help).into(), vm)?;
+                dict.set_item("min", vm.ctx.new_int(o.min).into(), vm)?;
+                dict.set_item("max", vm.ctx.new_int(o.max).into(), vm)?;
+                let choices: Vec<PyObjectRef> =
+                    o.choices.into_iter().map(|c| vm.ctx.new_str(c).into()).collect();
+                dict.set_item("choices", vm.ctx.new_list(choices).into(), vm)?;
+                Ok(dict.into())
+            })
+            .collect()
+    }
+
+    // -------------------------------------------------------- start menu --
+
+    #[pyfunction]
+    fn menu_entries(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let entries = read(|k, _| k.api_menu_entries()).ok_or_else(|| detached(vm))?;
+        entries
+            .into_iter()
+            .map(|e| {
+                let dict = vm.ctx.new_dict();
+                dict.set_item("id", vm.ctx.new_str(e.id).into(), vm)?;
+                dict.set_item("name", vm.ctx.new_str(e.name).into(), vm)?;
+                dict.set_item("comment", vm.ctx.new_str(e.comment).into(), vm)?;
+                dict.set_item("package", vm.ctx.new_str(e.package).into(), vm)?;
+                dict.set_item("args", vm.ctx.new_str(e.args).into(), vm)?;
+                dict.set_item("icon", vm.ctx.new_str(e.icon).into(), vm)?;
+                dict.set_item("category", vm.ctx.new_str(e.category).into(), vm)?;
+                dict.set_item("subcategory", vm.ctx.new_str(e.subcategory).into(), vm)?;
+                Ok(dict.into())
+            })
+            .collect()
+    }
+
+    #[pyfunction]
+    fn launch_entry(entry: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_launch_entry(app, &entry))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
     // ------------------------------------------- window management (§5) --
 
     #[pyfunction]
@@ -475,6 +700,10 @@ mod retros_module {
                 dict.set_item("h", vm.ctx.new_int(w.h).into(), vm)?;
                 dict.set_item("focused", vm.ctx.new_bool(w.focused).into(), vm)?;
                 dict.set_item("visible", vm.ctx.new_bool(w.visible).into(), vm)?;
+                dict.set_item("state", vm.ctx.new_str(w.state).into(), vm)?;
+                dict.set_item("minimizable", vm.ctx.new_bool(w.minimizable).into(), vm)?;
+                dict.set_item("maximizable", vm.ctx.new_bool(w.maximizable).into(), vm)?;
+                dict.set_item("always_on_top", vm.ctx.new_bool(w.always_on_top).into(), vm)?;
                 Ok(dict.into())
             })
             .collect()
@@ -553,6 +782,42 @@ mod retros_module {
     #[pyfunction]
     fn win_at(x: i32, y: i32, vm: &VirtualMachine) -> PyResult<u32> {
         read(|k, app| k.api_win_at(app, x, y))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn win_set_state(window: u32, state: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_win_set_state(app, window, &state))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn win_state(window: u32, vm: &VirtualMachine) -> PyResult<String> {
+        read(|k, app| k.api_win_state(app, window).map(String::from))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    /// `(window, zone)`, or `(0, "")` when nothing is under the point.
+    #[pyfunction]
+    fn win_hit_test(x: i32, y: i32, vm: &VirtualMachine) -> PyResult<(u32, String)> {
+        read(|k, app| k.api_win_hit_test(app, x, y).map(|(id, zone)| (id, String::from(zone))))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn win_set_work_area(x: i32, y: i32, w: u32, h: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_win_set_work_area(app, x, y, w, h))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn set_cursor(name: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_set_cursor(app, &name))
             .ok_or_else(|| detached(vm))?
             .map_err(|e| api_err(vm, e))
     }

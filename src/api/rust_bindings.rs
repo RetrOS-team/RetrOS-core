@@ -318,6 +318,133 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         let app = caller.data().app;
         caller.data().kernel.borrow_mut().api_close(app);
     })?;
+    linker.func_wrap("retros", "move_window", |caller: Caller<'_, HostCtx>, x: i32, y: i32| {
+        let app = caller.data().app;
+        let _ = caller.data().kernel.borrow_mut().api_move(app, x, y);
+    })?;
+    linker.func_wrap(
+        "retros",
+        "set_window_state",
+        |mut caller: Caller<'_, HostCtx>, ptr: i32, len: i32| -> i32 {
+            let Some(state) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_set_window_state(app, &state) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "window_state",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let app = caller.data().app;
+            let state = match k!(caller).borrow().api_window_state(app) {
+                Ok(s) => s,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, state.as_bytes())
+        },
+    )?;
+
+    // Four accessors rather than one packed return, the same way `screen_width` and
+    // `screen_height` are split: wasm functions return a single scalar.
+    linker.func_wrap("retros", "work_area_x", |caller: Caller<'_, HostCtx>| -> i32 {
+        caller.data().kernel.borrow().api_work_area().0
+    })?;
+    linker.func_wrap("retros", "work_area_y", |caller: Caller<'_, HostCtx>| -> i32 {
+        caller.data().kernel.borrow().api_work_area().1
+    })?;
+    linker.func_wrap("retros", "work_area_w", |caller: Caller<'_, HostCtx>| -> i32 {
+        caller.data().kernel.borrow().api_work_area().2 as i32
+    })?;
+    linker.func_wrap("retros", "work_area_h", |caller: Caller<'_, HostCtx>| -> i32 {
+        caller.data().kernel.borrow().api_work_area().3 as i32
+    })?;
+
+    // ------------------------------------------------------ direct to screen --
+    //
+    // Unlike the `draw_*` calls these report failure, because the only way they fail is a
+    // missing `direct_screen` permission and an app author needs to be told that.
+
+    linker.func_wrap(
+        "retros",
+        "screen_pixel",
+        |caller: Caller<'_, HostCtx>, x: i32, y: i32, color: i32| -> i32 {
+            let app = caller.data().app;
+            match caller.data().kernel.borrow_mut().api_screen_pixel(app, x, y, color as u32) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "screen_rect",
+        |caller: Caller<'_, HostCtx>,
+         x: i32,
+         y: i32,
+         w: i32,
+         h: i32,
+         color: i32,
+         filled: i32|
+         -> i32 {
+            let app = caller.data().app;
+            match caller
+                .data()
+                .kernel
+                .borrow_mut()
+                .api_screen_rect(app, x, y, w, h, color as u32, filled != 0)
+            {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "screen_line",
+        |caller: Caller<'_, HostCtx>, x0: i32, y0: i32, x1: i32, y1: i32, color: i32| -> i32 {
+            let app = caller.data().app;
+            match caller
+                .data()
+                .kernel
+                .borrow_mut()
+                .api_screen_line(app, x0, y0, x1, y1, color as u32)
+            {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "screen_text",
+        |mut caller: Caller<'_, HostCtx>, x: i32, y: i32, ptr: i32, len: i32, color: i32| -> i32 {
+            let Some(text) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_screen_text(app, x, y, &text, color as u32) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "screen_sprite",
+        |caller: Caller<'_, HostCtx>, sprite: i32, x: i32, y: i32| -> i32 {
+            let app = caller.data().app;
+            match caller
+                .data()
+                .kernel
+                .borrow_mut()
+                .api_screen_sprite(app, sprite.max(0) as u32, x, y)
+            {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
 
     // ----------------------------------------------------------- filesystem --
 
@@ -384,6 +511,61 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             let Some(path) = read_str(&mut caller, path, path_len) else { return 0 };
             let app = caller.data().app;
             k!(caller).borrow().api_fs_exists(app, &path) as i32
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "fs_mkdir",
+        |mut caller: Caller<'_, HostCtx>, path: i32, path_len: i32| -> i32 {
+            let Some(path) = read_str(&mut caller, path, path_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow().api_fs_mkdir(app, &path) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "fs_rename",
+        |mut caller: Caller<'_, HostCtx>, from: i32, from_len: i32, to: i32, to_len: i32| -> i32 {
+            let Some(from) = read_str(&mut caller, from, from_len) else { return ERR };
+            let Some(to) = read_str(&mut caller, to, to_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow().api_fs_rename(app, &from, &to) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "fs_copy",
+        |mut caller: Caller<'_, HostCtx>, from: i32, from_len: i32, to: i32, to_len: i32| -> i32 {
+            let Some(from) = read_str(&mut caller, from, from_len) else { return ERR };
+            let Some(to) = read_str(&mut caller, to, to_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow().api_fs_copy(app, &from, &to) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "fs_stat",
+        |mut caller: Caller<'_, HostCtx>, path: i32, path_len: i32, out: i32, cap: i32| -> i32 {
+            let Some(path) = read_str(&mut caller, path, path_len) else { return ERR };
+            let app = caller.data().app;
+            // A missing path is ERR like any other failure; `fs_exists` answers the
+            // "is it there" question without one.
+            let entry = match k!(caller).borrow().api_fs_stat(app, &path) {
+                Ok(Some(e)) => e,
+                _ => return ERR,
+            };
+            let text =
+                format!("{}\t{}\t{}\t{}", entry.name, entry.is_dir as u8, entry.size, entry.modified);
+            write_out(&mut caller, out, cap, text.as_bytes())
         },
     )?;
 
@@ -513,6 +695,163 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         },
     )?;
 
+    // ------------------------------------------------------------- settings --
+
+    linker.func_wrap(
+        "retros",
+        "setting",
+        |mut caller: Caller<'_, HostCtx>, key: i32, key_len: i32, out: i32, cap: i32| -> i32 {
+            let Some(key) = read_str(&mut caller, key, key_len) else { return ERR };
+            let app = caller.data().app;
+            let value = match k!(caller).borrow_mut().api_setting(app, &key) {
+                Ok(v) => v,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, value.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "setting_set",
+        |mut caller: Caller<'_, HostCtx>,
+         key: i32,
+         key_len: i32,
+         value: i32,
+         value_len: i32,
+         out: i32,
+         cap: i32|
+         -> i32 {
+            let Some(key) = read_str(&mut caller, key, key_len) else { return ERR };
+            let Some(value) = read_str(&mut caller, value, value_len) else { return ERR };
+            let app = caller.data().app;
+            // The stored value comes back: the schema may have clamped or normalised it.
+            let stored = match k!(caller).borrow_mut().api_setting_set(app, &key, &value) {
+                Ok(v) => v,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, stored.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "settings_get",
+        |mut caller: Caller<'_, HostCtx>,
+         package: i32,
+         package_len: i32,
+         key: i32,
+         key_len: i32,
+         out: i32,
+         cap: i32|
+         -> i32 {
+            let Some(package) = read_str(&mut caller, package, package_len) else { return ERR };
+            let Some(key) = read_str(&mut caller, key, key_len) else { return ERR };
+            let value = match k!(caller).borrow_mut().api_settings_get(&package, &key) {
+                Ok(v) => v,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, value.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "settings_set",
+        |mut caller: Caller<'_, HostCtx>,
+         package: i32,
+         package_len: i32,
+         key: i32,
+         key_len: i32,
+         value: i32,
+         value_len: i32,
+         out: i32,
+         cap: i32|
+         -> i32 {
+            let Some(package) = read_str(&mut caller, package, package_len) else { return ERR };
+            let Some(key) = read_str(&mut caller, key, key_len) else { return ERR };
+            let Some(value) = read_str(&mut caller, value, value_len) else { return ERR };
+            let app = caller.data().app;
+            let stored = match k!(caller).borrow_mut().api_settings_set(app, &package, &key, &value)
+            {
+                Ok(v) => v,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, stored.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "settings_pages",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let pages = k!(caller).borrow().api_settings_pages();
+            let mut text = String::new();
+            for p in pages {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    p.package, p.title, p.category, p.parent, p.option_count
+                ));
+            }
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "settings_options",
+        |mut caller: Caller<'_, HostCtx>, package: i32, package_len: i32, out: i32, cap: i32| -> i32 {
+            let Some(package) = read_str(&mut caller, package, package_len) else { return ERR };
+            let options = match k!(caller).borrow_mut().api_settings_options(&package) {
+                Ok(o) => o,
+                Err(_) => return ERR,
+            };
+            let mut text = String::new();
+            for o in options {
+                // `choices` is a list inside a row, so it needs a third separator: unit
+                // separator, which tab and newline delimited text never contains.
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    o.key,
+                    o.label,
+                    o.kind,
+                    o.value,
+                    o.default,
+                    o.help,
+                    o.min,
+                    o.max,
+                    o.choices.join("\u{1f}")
+                ));
+            }
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+
+    // ----------------------------------------------------------- start menu --
+
+    linker.func_wrap(
+        "retros",
+        "menu_entries",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let entries = k!(caller).borrow().api_menu_entries();
+            let mut text = String::new();
+            for e in entries {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    e.id, e.name, e.comment, e.package, e.args, e.icon, e.category, e.subcategory
+                ));
+            }
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "launch_entry",
+        |mut caller: Caller<'_, HostCtx>, id: i32, id_len: i32| -> i32 {
+            let Some(id) = read_str(&mut caller, id, id_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_launch_entry(app, &id) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+
     // ---------------------------------------------------- window management --
 
     linker.func_wrap(
@@ -527,8 +866,18 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             let mut text = String::new();
             for w in windows {
                 text.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                    w.id, w.x, w.y, w.w, w.h, w.focused as u8, w.visible as u8
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    w.id,
+                    w.x,
+                    w.y,
+                    w.w,
+                    w.h,
+                    w.focused as u8,
+                    w.visible as u8,
+                    w.state,
+                    w.minimizable as u8,
+                    w.maximizable as u8,
+                    w.always_on_top as u8
                 ));
             }
             write_out(&mut caller, out, cap, text.as_bytes())
@@ -604,6 +953,78 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         |caller: Caller<'_, HostCtx>, x: i32, y: i32| -> i32 {
             let app = caller.data().app;
             caller.data().kernel.borrow().api_win_at(app, x, y).map_or(ERR, |id| id as i32)
+        },
+    )?;
+    // Not a `win_action!`: that macro's first argument is a window id, and this one takes
+    // a screen coordinate that may legitimately be negative.
+    linker.func_wrap(
+        "retros",
+        "win_set_work_area",
+        |caller: Caller<'_, HostCtx>, x: i32, y: i32, w: i32, h: i32| -> i32 {
+            let app = caller.data().app;
+            match caller.data().kernel.borrow_mut().api_win_set_work_area(
+                app,
+                x,
+                y,
+                w.max(1) as u32,
+                h.max(1) as u32,
+            ) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        "retros",
+        "win_set_state",
+        |mut caller: Caller<'_, HostCtx>, window: i32, ptr: i32, len: i32| -> i32 {
+            let Some(state) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_win_set_state(app, window.max(0) as u32, &state) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "win_state",
+        |mut caller: Caller<'_, HostCtx>, window: i32, out: i32, cap: i32| -> i32 {
+            let app = caller.data().app;
+            let state = match k!(caller).borrow().api_win_state(app, window.max(0) as u32) {
+                Ok(s) => s,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, state.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "win_hit_test",
+        |mut caller: Caller<'_, HostCtx>, x: i32, y: i32, out: i32, cap: i32| -> i32 {
+            let app = caller.data().app;
+            let (window, zone) = match k!(caller).borrow().api_win_hit_test(app, x, y) {
+                Ok(hit) => hit,
+                Err(_) => return ERR,
+            };
+            // A wasm function returns one scalar, and the id and the zone must describe the
+            // same instant, so both travel in the buffer as "<id>\t<zone>" rather than
+            // being split into two calls the way `mouse_x`/`mouse_y` are.
+            let text = format!("{window}\t{zone}");
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "set_cursor",
+        |mut caller: Caller<'_, HostCtx>, ptr: i32, len: i32| -> i32 {
+            let Some(name) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_set_cursor(app, &name) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
         },
     )?;
     linker.func_wrap("retros", "chrome_title_height", |caller: Caller<'_, HostCtx>| -> i32 {
