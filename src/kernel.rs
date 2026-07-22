@@ -132,12 +132,11 @@ impl Kernel {
             pending_events: Vec::new(),
         };
         kernel.publish_theme();
+        kernel.publish_system();
         kernel.compositor.set_screen(screen.0, screen.1);
         kernel
     }
 
-    /// Push the theme into shared memory so `desktop-interface` can read it without a
-    /// filesystem permission (plans.md §3.6, §4.3).
     /// Queue an event for one app, delivered by the frame loop between ticks.
     pub fn post_event(&mut self, target: AppId, event: &str, arg: &str) {
         self.pending_events.push((target, event.to_owned(), arg.to_owned()));
@@ -153,9 +152,30 @@ impl Kernel {
         self.entries = DesktopEntries::scan(&self.paths.user_applications(), &self.registry);
     }
 
+    /// Push the theme into shared memory so `desktop-interface` can read it without a
+    /// filesystem permission (plans.md §3.6, §4.3).
     pub fn publish_theme(&mut self) {
         for (key, value) in self.theme.as_shared_entries() {
             self.memory.set_shared(&format!("theme.{key}"), &value);
+        }
+    }
+
+    /// Publish the parts of `system.toml` that packages have a legitimate reason to read.
+    ///
+    /// A monitor needs the frame budget to turn a tick time into a percentage, and has no
+    /// other way to learn it: system.toml is in no package's sandbox and the value is not
+    /// a package setting. Only these few keys, not the whole file -- the mixin list and
+    /// the boot package are the core's business.
+    pub fn publish_system(&mut self) {
+        let entries = [
+            ("target_fps", self.config.target_fps.to_string()),
+            ("language", self.config.language.clone()),
+            ("theme", self.config.theme.clone()),
+            ("display_profile", self.config.display_profile.clone()),
+            ("version", env!("CARGO_PKG_VERSION").to_string()),
+        ];
+        for (key, value) in entries {
+            self.memory.set_shared(&format!("system.{key}"), &value);
         }
     }
 

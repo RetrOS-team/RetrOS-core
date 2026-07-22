@@ -171,23 +171,43 @@ impl FrameBuffer {
         w: u32,
         h: u32,
     ) {
-        for row in 0..h {
-            let sy = src_y + row;
-            if sy >= src.height {
-                break;
-            }
-            let dy = dst_y + row as i32;
-            if dy < 0 || dy >= self.height as i32 {
+        // Clip once, then work on whole rows. The obvious per-pixel version re-checks
+        // bounds for every one of ~300k pixels per full-screen blit, and at 60fps with
+        // several stacked windows that alone was most of a frame.
+        let x0 = dst_x.max(0);
+        let y0 = dst_y.max(0);
+        let x1 = (dst_x + w.min(src.width.saturating_sub(src_x)) as i32).min(self.width as i32);
+        let y1 = (dst_y + h.min(src.height.saturating_sub(src_y)) as i32).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span = (x1 - x0) as usize;
+
+        for dy in y0..y1 {
+            let sy = src_y as usize + (dy - dst_y) as usize;
+            let sx = src_x as usize + (x0 - dst_x) as usize;
+            let s = sy * src.width as usize + sx;
+            let d = dy as usize * self.width as usize + x0 as usize;
+
+            let source = &src.pixels[s..s + span];
+            let dest = &mut self.pixels[d..d + span];
+
+            // Three cases, cheapest first. A fully opaque row is a memcpy; a fully
+            // transparent one is nothing at all -- which is the common case for the
+            // shell's full-screen surface, where all but the taskbar is transparent.
+            if source.iter().all(|p| p >> 24 == 0xFF) {
+                dest.copy_from_slice(source);
+            } else if source.iter().all(|p| p >> 24 == 0) {
                 continue;
-            }
-            for col in 0..w {
-                let sx = src_x + col;
-                if sx >= src.width {
-                    break;
+            } else {
+                for (d, s) in dest.iter_mut().zip(source) {
+                    let alpha = s >> 24;
+                    if alpha == 0xFF {
+                        *d = *s;
+                    } else if alpha != 0 {
+                        *d = blend(*d, *s);
+                    }
                 }
-                let dx = dst_x + col as i32;
-                let color = src.pixels[(sy * src.width + sx) as usize];
-                self.draw_pixel(dx, dy, color);
             }
         }
     }
@@ -208,6 +228,36 @@ impl FrameBuffer {
         if dst_w == 0 || dst_h == 0 {
             return;
         }
+
+        // Integer nearest-neighbour is the case that actually runs: a fixed-resolution
+        // profile is integer-scaled into the window on every single frame. Expanding one
+        // source row into a scratch row and then copying that row `scale` times replaces
+        // ~1.2M float multiplies and per-pixel bounds checks with a handful of memcpys.
+        if !smooth
+            && dst_w % src.width == 0
+            && dst_h % src.height == 0
+            && dst_x >= 0
+            && dst_y >= 0
+            && dst_x + dst_w as i32 <= self.width as i32
+            && dst_y + dst_h as i32 <= self.height as i32
+        {
+            let sx = (dst_w / src.width) as usize;
+            let sy = (dst_h / src.height) as usize;
+            let mut row = vec![0u32; dst_w as usize];
+            for src_row in 0..src.height as usize {
+                let s = src_row * src.width as usize;
+                for (col, px) in src.pixels[s..s + src.width as usize].iter().enumerate() {
+                    row[col * sx..(col + 1) * sx].fill(*px);
+                }
+                for rep in 0..sy {
+                    let dy = dst_y as usize + src_row * sy + rep;
+                    let d = dy * self.width as usize + dst_x as usize;
+                    self.pixels[d..d + dst_w as usize].copy_from_slice(&row);
+                }
+            }
+            return;
+        }
+
         let x_ratio = src.width as f32 / dst_w as f32;
         let y_ratio = src.height as f32 / dst_h as f32;
 

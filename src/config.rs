@@ -53,7 +53,7 @@ impl Default for SystemConfig {
             window_scale: 3,
             target_fps: 60,
             language: "en".to_owned(),
-            theme: "classic".to_owned(),
+            theme: "azure".to_owned(),
             keybinds: BTreeMap::new(),
         }
     }
@@ -140,6 +140,12 @@ pub struct ThemeConfig {
     /// `.pointer` cursor theme, resolved relative to `ui/cursors/`. Empty means the
     /// built-in arrow, which needs no asset and therefore never fails to load.
     pub cursor_theme: String,
+    /// Hide the host operating system's pointer over the RetrOS window.
+    ///
+    /// On by default: RetrOS draws its own cursor, and two pointers a few pixels apart
+    /// is worse than either alone. Turn it off if a driver or compositor makes the drawn
+    /// one lag behind the real one.
+    pub hide_system_cursor: bool,
 }
 
 impl Default for ThemeConfig {
@@ -177,6 +183,7 @@ impl Default for ThemeConfig {
             cursor_fill: "#ffffff".to_owned(),
             cursor_outline: "#000000".to_owned(),
             cursor_theme: "default".to_owned(),
+            hide_system_cursor: true,
         }
     }
 }

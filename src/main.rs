@@ -286,6 +286,7 @@ impl ApplicationHandler for RetrOsApp {
         let attributes = Window::default_attributes()
             .with_title("RetrOS")
             .with_inner_size(self.initial_window_size());
+        let hide_cursor = self.system.kernel.borrow().theme.hide_system_cursor;
 
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Rc::new(w),
@@ -309,6 +310,11 @@ impl ApplicationHandler for RetrOsApp {
                 return;
             }
         }
+
+        // RetrOS draws its own pointer, so the host one is turned off over the window.
+        // Two pointers a few pixels apart is worse than either alone -- and the drawn one
+        // is the one that matches the desktop's scale and theme.
+        window.set_cursor_visible(!hide_cursor);
 
         let size = window.inner_size();
         self.window = Some(window);
