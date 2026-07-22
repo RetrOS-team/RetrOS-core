@@ -67,6 +67,37 @@ fn main() -> anyhow::Result<()> {
         system.tick_all(1.0 / 60.0);
     }
 
+    // `RETROS_SHOT_CLICK=320,460,right` moves the pointer there and clicks, so menus and
+    // hover states can be photographed too. Same reasoning as RETROS_SHOT_KEYS: without
+    // it, everything that only exists mid-interaction is invisible to a headless run.
+    if let Ok(spec) = std::env::var("RETROS_SHOT_CLICK") {
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        let x: i32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let y: i32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let button = match parts.get(2).copied().unwrap_or("left") {
+            "right" => retros::input::Button::Right,
+            "middle" => retros::input::Button::Middle,
+            _ => retros::input::Button::Left,
+        };
+
+        system.kernel.borrow_mut().input.on_mouse_move(x, y);
+        system.tick_all(1.0 / 60.0);
+
+        system.kernel.borrow_mut().input.press_button(button);
+        system.tick_all(1.0 / 60.0);
+
+        {
+            let mut kernel = system.kernel.borrow_mut();
+            kernel.input.begin_frame();
+            kernel.input.release_button(button);
+        }
+        system.tick_all(1.0 / 60.0);
+        // One more with no edges left, which is the frame a menu opened by the press is
+        // actually drawn in.
+        system.kernel.borrow_mut().input.begin_frame();
+        system.tick_all(1.0 / 60.0);
+    }
+
     let (w, h) = system.kernel.borrow().screen;
     let mut fb = FrameBuffer::new(w, h);
     {
