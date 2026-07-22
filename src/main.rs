@@ -83,6 +83,17 @@ fn main() -> Result<()> {
         }
     }
 
+    // System furniture -- the wallpaper and anything else listed in system.toml -- comes
+    // up after the shell so it can already see the shell's published theme values.
+    for id in config.default_packages.clone() {
+        if id.trim().is_empty() {
+            continue;
+        }
+        if let Err(e) = system.launch(&id, "") {
+            eprintln!("retros: could not start the default package {id:?}: {e:#}");
+        }
+    }
+
     // Developer aid: `RETROS_LAUNCH=console,file-manager cargo run` opens packages at
     // boot without clicking through the launcher.
     if let Ok(extra) = std::env::var("RETROS_LAUNCH") {

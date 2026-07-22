@@ -17,6 +17,9 @@ use crate::display::rgb;
 pub struct SystemConfig {
     /// Package launched automatically at boot (§7 step 5).
     pub boot_package: String,
+    /// Packages started alongside the shell at boot: system furniture such as the
+    /// wallpaper, which the user should not have to launch by hand.
+    pub default_packages: Vec<String>,
     /// Active display profile package id. Empty means "no profile": the framebuffer
     /// follows the host window at native resolution, which is the core's own default.
     pub display_profile: String,
@@ -38,6 +41,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             boot_package: "desktop-interface".to_owned(),
+            default_packages: vec!["background".to_owned()],
             display_profile: String::new(),
             mixins: Vec::new(),
             window_width: 1152,

@@ -487,7 +487,12 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             // One entry per line: name \t is_dir \t size.
             let mut text = String::new();
             for e in entries {
-                text.push_str(&format!("{}\t{}\t{}\n", e.name, e.is_dir as u8, e.size));
+                // Same four fields as fs_stat: a file manager showing a date column
+                // should not have to stat every row it just listed.
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    e.name, e.is_dir as u8, e.size, e.modified
+                ));
             }
             write_out(&mut caller, out, cap, text.as_bytes())
         },
@@ -866,7 +871,7 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             let mut text = String::new();
             for w in windows {
                 text.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     w.id,
                     w.x,
                     w.y,
@@ -877,7 +882,8 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
                     w.state,
                     w.minimizable as u8,
                     w.maximizable as u8,
-                    w.always_on_top as u8
+                    w.always_on_top as u8,
+                    w.always_on_bottom as u8
                 ));
             }
             write_out(&mut caller, out, cap, text.as_bytes())

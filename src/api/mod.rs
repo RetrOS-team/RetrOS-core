@@ -111,6 +111,9 @@ pub struct WindowInfo {
     pub minimizable: bool,
     pub maximizable: bool,
     pub always_on_top: bool,
+    /// Pinned below every ordinary window: a wallpaper rather than something the user
+    /// switches to. A taskbar has no business listing it.
+    pub always_on_bottom: bool,
 }
 
 impl Kernel {
@@ -875,6 +878,7 @@ impl Kernel {
                 minimizable: w.flags.minimizable,
                 maximizable: w.flags.maximizable,
                 always_on_top: w.flags.always_on_top,
+                always_on_bottom: w.flags.always_on_bottom,
             })
             .collect())
     }

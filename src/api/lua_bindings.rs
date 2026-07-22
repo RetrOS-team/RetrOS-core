@@ -183,6 +183,7 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
                     item.set("name", e.name.clone())?;
                     item.set("is_dir", e.is_dir)?;
                     item.set("size", e.size)?;
+                    item.set("modified", e.modified)?;
                     out.set(i + 1, item)?;
                 }
                 Ok(out)
@@ -389,6 +390,7 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
                     item.set("minimizable", w.minimizable)?;
                     item.set("maximizable", w.maximizable)?;
                     item.set("always_on_top", w.always_on_top)?;
+                    item.set("always_on_bottom", w.always_on_bottom)?;
                     out.set(i + 1, item)?;
                 }
                 Ok(out)

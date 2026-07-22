@@ -424,6 +424,7 @@ mod retros_module {
                 dict.set_item("name", vm.ctx.new_str(e.name).into(), vm)?;
                 dict.set_item("is_dir", vm.ctx.new_bool(e.is_dir).into(), vm)?;
                 dict.set_item("size", vm.ctx.new_int(e.size).into(), vm)?;
+                dict.set_item("modified", vm.ctx.new_int(e.modified).into(), vm)?;
                 Ok(dict.into())
             })
             .collect()
@@ -704,6 +705,11 @@ mod retros_module {
                 dict.set_item("minimizable", vm.ctx.new_bool(w.minimizable).into(), vm)?;
                 dict.set_item("maximizable", vm.ctx.new_bool(w.maximizable).into(), vm)?;
                 dict.set_item("always_on_top", vm.ctx.new_bool(w.always_on_top).into(), vm)?;
+                dict.set_item(
+                    "always_on_bottom",
+                    vm.ctx.new_bool(w.always_on_bottom).into(),
+                    vm,
+                )?;
                 Ok(dict.into())
             })
             .collect()
