@@ -70,7 +70,13 @@ fn main() -> anyhow::Result<()> {
     // `RETROS_SHOT_CLICK=320,460,right` moves the pointer there and clicks, so menus and
     // hover states can be photographed too. Same reasoning as RETROS_SHOT_KEYS: without
     // it, everything that only exists mid-interaction is invisible to a headless run.
-    if let Ok(spec) = std::env::var("RETROS_SHOT_CLICK") {
+    // Several clicks separated by `;` are played in order, because reaching most states
+    // takes more than one -- selecting a page and *then* opening its drop-down.
+    for spec in std::env::var("RETROS_SHOT_CLICK").unwrap_or_default().split(';') {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            continue;
+        }
         let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
         let x: i32 = parts.first().and_then(|v| v.parse().ok()).unwrap_or(0);
         let y: i32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);

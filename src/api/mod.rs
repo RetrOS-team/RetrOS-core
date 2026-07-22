@@ -21,6 +21,7 @@ use crate::display::window::{Rect, WindowId, WindowState};
 use crate::display::FrameBuffer;
 use crate::fs::{Entry, FsError};
 use crate::input::Button;
+use crate::config::SystemConfig;
 use crate::kernel::{Kernel, ScreenCmd};
 use crate::runtime::{AppId, SpriteId};
 
@@ -750,17 +751,37 @@ impl Kernel {
     // drawing their own page. A package always reads and writes its *own* settings; the
     // settings app needs `settings_write` to touch anyone else's.
 
-    fn schema_of(&self, package_id: &str) -> ApiResult<&crate::settings::SettingsSection> {
+    /// The schema for one page, including the synthetic one the engine contributes for
+    /// its own configuration (`SystemConfig::SETTINGS_ID`). Owned rather than borrowed,
+    /// because that one is built on demand from what this install actually has.
+    fn schema_of(&self, package_id: &str) -> ApiResult<crate::settings::SettingsSection> {
+        if package_id == SystemConfig::SETTINGS_ID {
+            let themes = crate::config::ThemeConfig::available(&self.paths.user_config);
+            let profiles: Vec<String> = self
+                .registry
+                .by_kind(crate::manifest::Kind::Profile)
+                .map(|p| p.manifest.id().to_owned())
+                .collect();
+            // Only packages that could plausibly *be* a shell: anything runnable that
+            // asks for the window-manager permission.
+            let shells: Vec<String> = self
+                .registry
+                .iter()
+                .filter(|p| p.kind().is_app() && p.manifest.permissions.window_manager)
+                .map(|p| p.manifest.id().to_owned())
+                .collect();
+            return Ok(SystemConfig::settings_schema(&themes, &profiles, &shells));
+        }
         self.registry
             .get(package_id)
-            .map(|p| &p.manifest.settings)
+            .map(|p| p.manifest.settings.clone())
             .ok_or_else(|| ApiError::NoSuchPackage(package_id.to_owned()))
     }
 
     /// One of this package's own settings.
     pub fn api_setting(&mut self, app: AppId, key: &str) -> ApiResult<String> {
         let id = self.api_package_id(app);
-        let schema = self.schema_of(&id)?.clone();
+        let schema = self.schema_of(&id)?;
         Ok(self.settings.get(&id, &schema, key))
     }
 
@@ -771,8 +792,15 @@ impl Kernel {
 
     /// Every page the settings app should render, in menu order.
     pub fn api_settings_pages(&self) -> Vec<SettingsPage> {
-        let mut pages: Vec<SettingsPage> = self
-            .registry
+        let mut pages: Vec<SettingsPage> = std::iter::once(SettingsPage {
+            package: SystemConfig::SETTINGS_ID.to_owned(),
+            title: "RetrOS".to_owned(),
+            category: "System".to_owned(),
+            parent: String::new(),
+            option_count: 0,
+        })
+        .chain(
+            self.registry
             .iter()
             .filter(|p| !p.manifest.settings.is_empty())
             .map(|p| {
@@ -788,16 +816,34 @@ impl Kernel {
                     parent: s.parent.clone(),
                     option_count: s.options.len(),
                 }
-            })
-            .collect();
+            }),
+        )
+        .collect();
+
+        // The engine's own page is built on demand; fill in its option count here rather
+        // than constructing the whole schema twice.
+        if let Ok(schema) = self.schema_of(SystemConfig::SETTINGS_ID) {
+            if let Some(page) = pages.first_mut() {
+                page.option_count = schema.options.len();
+            }
+        }
         pages.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.title.cmp(&b.title)));
         pages
     }
 
     /// One page's controls, each carrying its current value.
     pub fn api_settings_options(&mut self, package_id: &str) -> ApiResult<Vec<SettingsOption>> {
-        let schema = self.schema_of(package_id)?.clone();
-        let values = self.settings.all(package_id, &schema);
+        let schema = self.schema_of(package_id)?;
+        let values = if package_id == SystemConfig::SETTINGS_ID {
+            // The engine's values live in system.toml, not in the per-package store.
+            schema
+                .options
+                .iter()
+                .filter_map(|o| Some((o.key.clone(), self.config.get_field(&o.key)?)))
+                .collect()
+        } else {
+            self.settings.all(package_id, &schema)
+        };
         Ok(schema
             .options
             .iter()
@@ -816,7 +862,10 @@ impl Kernel {
     }
 
     pub fn api_settings_get(&mut self, package_id: &str, key: &str) -> ApiResult<String> {
-        let schema = self.schema_of(package_id)?.clone();
+        if package_id == SystemConfig::SETTINGS_ID {
+            return Ok(self.config.get_field(key).unwrap_or_default());
+        }
+        let schema = self.schema_of(package_id)?;
         Ok(self.settings.get(package_id, &schema, key))
     }
 
@@ -839,7 +888,27 @@ impl Kernel {
     /// Store a value and tell the owning package, if it is running, that it changed.
     /// Without the notification a live setting would only take effect on next launch.
     fn write_setting(&mut self, package_id: &str, key: &str, value: &str) -> ApiResult<String> {
-        let schema = self.schema_of(package_id)?.clone();
+        let schema = self.schema_of(package_id)?;
+
+        // The engine's own settings are validated by the same schema machinery, then
+        // written to system.toml rather than to the per-package store -- otherwise the
+        // file the user edits by hand and the file the settings app writes would be two
+        // different files claiming the same thing.
+        if package_id == SystemConfig::SETTINGS_ID {
+            let def = schema
+                .get(key)
+                .ok_or_else(|| ApiError::Invalid(format!("no system setting called {key:?}")))?;
+            let stored = def.validate(value).map_err(|e| ApiError::Invalid(format!("{key}: {e}")))?;
+            if !self.config.set_field(key, &stored) {
+                return Err(ApiError::Invalid(format!("{key} cannot be set")));
+            }
+            crate::config::write_toml(&self.paths.system_toml(), &self.config)
+                .map_err(|e| ApiError::Other(format!("saving system.toml: {e:#}")))?;
+            // Frame rate is the one field that means something before the next boot.
+            self.publish_system();
+            return Ok(stored);
+        }
+
         let stored = self
             .settings
             .set(package_id, &schema, key, value)

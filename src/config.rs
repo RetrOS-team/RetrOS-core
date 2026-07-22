@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::display::compositor::ChromeTheme;
+use crate::settings::SettingsSection;
 use crate::display::rgb;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +77,156 @@ impl SystemConfig {
             },
             Err(_) => Self::default(),
         }
+    }
+
+    /// The reserved package id under which the engine's own configuration appears in the
+    /// settings app.
+    ///
+    /// The core is not a package and has no manifest, so it cannot declare a `[settings]`
+    /// schema the way everything else does. It contributes a synthetic one instead --
+    /// which is better than the alternative of a settings app that special-cases the
+    /// system, since every other consumer of the settings API gets it for free too.
+    pub const SETTINGS_ID: &'static str = "system";
+
+    /// The schema for that page. `themes`, `profiles` and `boot_packages` are the choices
+    /// available on this install, so the page offers what exists rather than free text
+    /// the user can get wrong.
+    pub fn settings_schema(
+        themes: &[String],
+        profiles: &[String],
+        boot_packages: &[String],
+    ) -> SettingsSection {
+        use crate::settings::{OptionDef, OptionType};
+
+        let option = |key: &str, label: &str, kind: OptionType, default: String, help: &str| {
+            OptionDef {
+                key: key.to_owned(),
+                label: Some(label.to_owned()),
+                kind,
+                default,
+                choices: Vec::new(),
+                help: help.to_owned(),
+                min: None,
+                max: None,
+            }
+        };
+        let d = SystemConfig::default();
+
+        let mut theme_choices = themes.to_vec();
+        if theme_choices.is_empty() {
+            theme_choices.push(d.theme.clone());
+        }
+        // An empty profile is a real, meaningful choice -- it means "native resolution,
+        // follow the window" -- so it is offered rather than hidden.
+        let mut profile_choices = vec![String::new()];
+        profile_choices.extend(profiles.iter().cloned());
+
+        let mut options = vec![
+            OptionDef {
+                choices: theme_choices,
+                ..option("theme", "Theme", OptionType::Enum, d.theme.clone(),
+                    "Colors and window chrome. Applies at the next boot.")
+            },
+            OptionDef {
+                choices: profile_choices,
+                ..option("display_profile", "Display profile", OptionType::Enum,
+                    d.display_profile.clone(),
+                    "Framebuffer resolution, palette and scaling. Empty means native: the \
+                     framebuffer follows the window, in true color. Applies at the next boot.")
+            },
+            OptionDef {
+                min: Some(1),
+                max: Some(8),
+                ..option("window_scale", "Window scale", OptionType::Int,
+                    d.window_scale.to_string(),
+                    "How many real pixels one framebuffer pixel occupies when a profile \
+                     is active. Applies at the next boot.")
+            },
+            OptionDef {
+                min: Some(160),
+                max: Some(7680),
+                ..option("window_width", "Window width", OptionType::Int,
+                    d.window_width.to_string(),
+                    "Initial host window size, in real pixels. Used when no profile is \
+                     active. Applies at the next boot.")
+            },
+            OptionDef {
+                min: Some(120),
+                max: Some(4320),
+                ..option("window_height", "Window height", OptionType::Int,
+                    d.window_height.to_string(), "")
+            },
+            OptionDef {
+                min: Some(15),
+                max: Some(240),
+                ..option("target_fps", "Target frame rate", OptionType::Int,
+                    d.target_fps.to_string(),
+                    "Frames per second the loop aims for. Takes effect immediately.")
+            },
+            option("language", "Language", OptionType::Text, d.language.clone(),
+                "Read by packages, not by the core."),
+        ];
+
+        if !boot_packages.is_empty() {
+            options.insert(0, OptionDef {
+                choices: boot_packages.to_vec(),
+                ..option("boot_package", "Shell", OptionType::Enum, d.boot_package.clone(),
+                    "The package launched at boot. Change this only if you have another \
+                     desktop shell installed -- the wrong value boots to an empty screen.")
+            });
+        }
+
+        SettingsSection {
+            category: "System".to_owned(),
+            parent: String::new(),
+            title: "RetrOS".to_owned(),
+            options,
+        }
+    }
+
+    /// Read one field by the key its schema uses.
+    pub fn get_field(&self, key: &str) -> Option<String> {
+        Some(match key {
+            "boot_package" => self.boot_package.clone(),
+            "theme" => self.theme.clone(),
+            "display_profile" => self.display_profile.clone(),
+            "window_scale" => self.window_scale.to_string(),
+            "window_width" => self.window_width.to_string(),
+            "window_height" => self.window_height.to_string(),
+            "target_fps" => self.target_fps.to_string(),
+            "language" => self.language.clone(),
+            _ => return None,
+        })
+    }
+
+    /// Write one field. The value has already been validated against the schema, so the
+    /// parses here cannot fail in practice -- but an unparseable number is ignored rather
+    /// than panicking, because this is reachable from package code.
+    pub fn set_field(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "boot_package" => self.boot_package = value.to_owned(),
+            "theme" => self.theme = value.to_owned(),
+            "display_profile" => self.display_profile = value.to_owned(),
+            "window_scale" => match value.parse() {
+                Ok(v) => self.window_scale = v,
+                Err(_) => return false,
+            },
+            "window_width" => match value.parse() {
+                Ok(v) => self.window_width = v,
+                Err(_) => return false,
+            },
+            "window_height" => match value.parse() {
+                Ok(v) => self.window_height = v,
+                Err(_) => return false,
+            },
+            "target_fps" => match value.parse() {
+                Ok(v) => self.target_fps = v,
+                Err(_) => return false,
+            },
+            "language" => self.language = value.to_owned(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn profile_id(&self) -> Option<&str> {

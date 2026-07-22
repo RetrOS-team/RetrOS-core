@@ -195,13 +195,23 @@ impl System {
 
     /// Tick every app that is due this frame, then drain queued launches and closes.
     pub fn tick_all(&mut self, dt: f64) {
+        // Ascending app id, which is launch order. `self.apps` is reordered by the
+        // swap_remove below, so without this the relative order of two apps in a frame is
+        // arbitrary -- and that matters: the shell is launched first, so ticking in id
+        // order means the focus it grants from a click is already in place when the
+        // clicked app runs. Otherwise an app saw the click that focused it only on the
+        // *next* frame, and only on some frames, which reads as "clicks sometimes do
+        // nothing".
         let due: Vec<AppId> = {
             let kernel = self.kernel.borrow();
-            self.apps
+            let mut ids: Vec<AppId> = self
+                .apps
                 .iter()
                 .map(|a| a.id)
                 .filter(|id| kernel.should_tick(*id))
-                .collect()
+                .collect();
+            ids.sort_unstable();
+            ids
         };
 
         for id in due {
