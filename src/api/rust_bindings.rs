@@ -291,6 +291,126 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         caller.data().kernel.borrow().api_window_id(app) as i32
     })?;
 
+    // ------------------------------------------------ clipping and layering --
+    //
+    // These report failure rather than swallowing it like the `draw_*` calls: a clip
+    // stack that is too deep and a layer above the ceiling are both mistakes in the app,
+    // and an author who is not told will spend the afternoon wondering why nothing drew.
+
+    linker.func_wrap(
+        "retros",
+        "clip_push",
+        |caller: Caller<'_, HostCtx>, x: i32, y: i32, w: i32, h: i32| -> i32 {
+            let app = caller.data().app;
+            match caller.data().kernel.borrow_mut().api_clip_push(
+                app,
+                x,
+                y,
+                w.max(0) as u32,
+                h.max(0) as u32,
+            ) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap("retros", "clip_pop", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_clip_pop(app) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+    linker.func_wrap("retros", "clip_reset", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_clip_reset(app) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+
+    // Four accessors rather than one packed return, the same way `work_area` is split
+    // and unlike `win_hit_test`: the clip is this app's own state and only this app's own
+    // calls move it, so four reads cannot disagree with each other the way a hit test and
+    // a second hit test can.
+    linker.func_wrap("retros", "clip_x", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        caller.data().kernel.borrow().api_clip_rect(app).0
+    })?;
+    linker.func_wrap("retros", "clip_y", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        caller.data().kernel.borrow().api_clip_rect(app).1
+    })?;
+    linker.func_wrap("retros", "clip_w", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        caller.data().kernel.borrow().api_clip_rect(app).2 as i32
+    })?;
+    linker.func_wrap("retros", "clip_h", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        caller.data().kernel.borrow().api_clip_rect(app).3 as i32
+    })?;
+
+    linker.func_wrap("retros", "layer", |caller: Caller<'_, HostCtx>, n: i32| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_layer(app, n.max(0) as u32) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+    linker.func_wrap("retros", "current_layer", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        caller.data().kernel.borrow().api_current_layer(app) as i32
+    })?;
+
+    // ---------------------------------------------------------------- power --
+    //
+    // Both need `permissions.power`, and both only take effect once the tick returns.
+
+    linker.func_wrap("retros", "shutdown", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_shutdown(app) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+    linker.func_wrap("retros", "reboot", |caller: Caller<'_, HostCtx>| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_reboot(app) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+
+    // --------------------------------------------------------- host handoff --
+    //
+    // Both need `permissions.host_open`.
+
+    linker.func_wrap(
+        "retros",
+        "host_open",
+        |mut caller: Caller<'_, HostCtx>, ptr: i32, len: i32| -> i32 {
+            let Some(path) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow().api_host_open(app, &path) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "host_path",
+        |mut caller: Caller<'_, HostCtx>, ptr: i32, len: i32, out: i32, cap: i32| -> i32 {
+            let Some(path) = read_str(&mut caller, ptr, len) else { return ERR };
+            let app = caller.data().app;
+            let real = match k!(caller).borrow().api_host_path(app, &path) {
+                Ok(p) => p,
+                Err(_) => return ERR,
+            };
+            write_out(&mut caller, out, cap, real.as_bytes())
+        },
+    )?;
+
     // --------------------------------------------------------------- window --
 
     linker.func_wrap(

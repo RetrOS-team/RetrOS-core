@@ -273,6 +273,84 @@ mod retros_module {
             .map_err(|e| api_err(vm, e))
     }
 
+    // --------------------------------------------- clipping and layering --
+
+    #[pyfunction]
+    fn clip_push(x: i32, y: i32, w: u32, h: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_clip_push(app, x, y, w, h))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn clip_pop(vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_clip_pop(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn clip_reset(vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_clip_reset(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    /// `(x, y, w, h)` of the clip in force, already intersected with every enclosing one.
+    #[pyfunction]
+    fn clip_rect(vm: &VirtualMachine) -> PyResult<(i32, i32, u32, u32)> {
+        read(|k, app| k.api_clip_rect(app)).ok_or_else(|| detached(vm))
+    }
+
+    /// Layer 0 draws immediately; anything higher is replayed after the tick.
+    #[pyfunction]
+    fn layer(n: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_layer(app, n))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn current_layer(vm: &VirtualMachine) -> PyResult<u32> {
+        read(|k, app| k.api_current_layer(app)).ok_or_else(|| detached(vm))
+    }
+
+    // ------------------------------------------------------------- power --
+    //
+    // Both need `permissions.power`, and both only take effect once the tick returns.
+
+    #[pyfunction]
+    fn shutdown(vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_shutdown(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn reboot(vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_reboot(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    // ------------------------------------------------------ host handoff --
+    //
+    // Both need `permissions.host_open`.
+
+    #[pyfunction]
+    fn host_open(path: String, vm: &VirtualMachine) -> PyResult<()> {
+        read(|k, app| k.api_host_open(app, &path))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn host_path(path: String, vm: &VirtualMachine) -> PyResult<String> {
+        read(|k, app| k.api_host_path(app, &path))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
     // ------------------------------------------------------------ window --
 
     #[pyfunction]
