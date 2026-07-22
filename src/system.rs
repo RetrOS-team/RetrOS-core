@@ -43,6 +43,50 @@ impl System {
         self.apps.len()
     }
 
+    /// Start every enabled service with `autostart`, in dependency order (`service.rs`).
+    pub fn start_services(&mut self) {
+        let (order, warnings) = {
+            let kernel = self.kernel.borrow();
+            crate::service::boot_order(&kernel.registry, &|id| !kernel.services.is_enabled(id))
+        };
+        for warning in warnings {
+            eprintln!("retros: {warning}");
+        }
+        for id in order {
+            self.start_service(&id);
+        }
+    }
+
+    /// Start one service by package id, recording the outcome.
+    pub fn start_service(&mut self, package_id: &str) -> bool {
+        self.kernel.borrow_mut().services.reset_restarts(package_id);
+        match self.launch(package_id, "") {
+            Ok(_) => {
+                self.kernel.borrow_mut().services.mark_running(package_id);
+                true
+            }
+            Err(e) => {
+                eprintln!("retros: service {package_id} failed to start: {e:#}");
+                let policy = self.restart_policy(package_id);
+                self.kernel
+                    .borrow_mut()
+                    .services
+                    .mark_stopped(package_id, true, policy, &format!("{e:#}"));
+                false
+            }
+        }
+    }
+
+    fn restart_policy(&self, package_id: &str) -> crate::service::RestartPolicy {
+        self.kernel
+            .borrow()
+            .registry
+            .get(package_id)
+            .and_then(|p| p.manifest.service.as_ref())
+            .map(|s| s.restart)
+            .unwrap_or_default()
+    }
+
     /// Load and start a package. Returns the new app's id.
     pub fn launch(&mut self, package_id: &str, args: &str) -> Result<AppId> {
         let (manifest, root, entry) = {
@@ -164,8 +208,14 @@ impl System {
             let Some(index) = self.apps.iter().position(|a| a.id == id) else { continue };
             // Take the instance out so `self` is not borrowed while app code runs.
             let mut app = self.apps.swap_remove(index);
+            let started = std::time::Instant::now();
             let result = self.tick_one(&mut app.instance, dt);
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             self.apps.push(app);
+
+            if let Some(info) = self.kernel.borrow_mut().app_mut(id) {
+                info.record_tick(elapsed);
+            }
 
             if let Err(e) = result {
                 let package = self
@@ -175,7 +225,11 @@ impl System {
                     .map(|a| a.package_id.clone())
                     .unwrap_or_default();
                 eprintln!("retros: {package} crashed and was stopped: {e:#}");
-                self.kernel.borrow_mut().request_close(id);
+                let mut kernel = self.kernel.borrow_mut();
+                if let Some(app) = kernel.app_mut(id) {
+                    app.crashed = true;
+                }
+                kernel.request_close(id);
             }
         }
 
@@ -265,7 +319,42 @@ impl System {
     }
 
     /// Stop one app: give it a chance to clean up, then forget it entirely.
+    ///
+    /// A service that stops here is handed to the restart policy: without that, a
+    /// crashed wallpaper would simply stay gone until the next boot.
     pub fn stop(&mut self, id: AppId) {
+        let service = {
+            let kernel = self.kernel.borrow();
+            kernel.app(id).and_then(|a| {
+                let package = a.package_id.clone();
+                kernel
+                    .registry
+                    .get(&package)
+                    .and_then(|p| p.manifest.service.as_ref())
+                    .map(|s| (package, s.restart))
+            })
+        };
+        let crashed = self.kernel.borrow().app(id).is_some_and(|a| a.crashed);
+
+        self.stop_inner(id);
+
+        if let Some((package, policy)) = service {
+            let restart = self.kernel.borrow_mut().services.mark_stopped(
+                &package,
+                crashed,
+                policy,
+                if crashed { "crashed" } else { "exited" },
+            );
+            if restart {
+                eprintln!("retros: restarting service {package}");
+                if self.launch(&package, "").is_ok() {
+                    self.kernel.borrow_mut().services.mark_running(&package);
+                }
+            }
+        }
+    }
+
+    fn stop_inner(&mut self, id: AppId) {
         let Some(index) = self.apps.iter().position(|a| a.id == id) else { return };
         let mut app = self.apps.swap_remove(index);
         let result: Result<()> = match &mut app.instance {

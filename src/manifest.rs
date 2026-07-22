@@ -97,6 +97,19 @@ pub struct Permissions {
     /// May read and write *other* packages' settings (plans.md has no settings system;
     /// see `settings.rs`). Exactly one package needs this: the settings app.
     pub settings_write: bool,
+    /// May list and stop *other* running apps.
+    ///
+    /// Not in plans.md. A task manager cannot exist without it. Listing is as revealing
+    /// as `ps`; stopping is destructive, and both are covered by the one permission
+    /// because a task manager that can only look is not a task manager.
+    pub process_manager: bool,
+    /// May start, stop and enable background services.
+    pub service_manager: bool,
+    /// May make network requests.
+    ///
+    /// The only permission that lets a package reach outside this machine at all. It is
+    /// listed last because it is the one to think hardest about before granting.
+    pub network: bool,
     /// May invoke `rospm`, the package manager (plans.md §4.3).
     ///
     /// Not in plans.md §4.2, but §4.3 requires the `console` package to be able to run
@@ -126,6 +139,15 @@ impl Permissions {
         }
         if self.settings_write {
             out.push("settings_write");
+        }
+        if self.process_manager {
+            out.push("process_manager");
+        }
+        if self.service_manager {
+            out.push("service_manager");
+        }
+        if self.network {
+            out.push("network");
         }
         if self.package_manager {
             out.push("package_manager");
@@ -231,6 +253,9 @@ pub struct Manifest {
     /// The page this package contributes to the settings app. Empty means it has none.
     #[serde(default)]
     pub settings: crate::settings::SettingsSection,
+    /// Present when this package is a background service (see `service.rs`).
+    #[serde(default)]
+    pub service: Option<crate::service::ServiceSection>,
 }
 
 impl Manifest {

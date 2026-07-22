@@ -17,9 +17,9 @@ use crate::display::rgb;
 pub struct SystemConfig {
     /// Package launched automatically at boot (§7 step 5).
     pub boot_package: String,
-    /// Packages started alongside the shell at boot: system furniture such as the
-    /// wallpaper, which the user should not have to launch by hand.
-    pub default_packages: Vec<String>,
+    /// Services turned off by the user. Everything else with `[service] autostart` runs
+    /// at boot; see `service.rs`.
+    pub services_disabled: Vec<String>,
     /// Active display profile package id. Empty means "no profile": the framebuffer
     /// follows the host window at native resolution, which is the core's own default.
     pub display_profile: String,
@@ -33,6 +33,10 @@ pub struct SystemConfig {
     pub window_scale: u32,
     pub target_fps: u32,
     pub language: String,
+    /// Active theme, by file name in `user/config/themes/`. Empty means
+    /// `user/config/theme.toml`, which is what a system upgraded from before themes
+    /// were a directory still has.
+    pub theme: String,
     /// Free-form action -> key-name map, read by the shell rather than the core.
     pub keybinds: BTreeMap<String, String>,
 }
@@ -41,7 +45,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             boot_package: "desktop-interface".to_owned(),
-            default_packages: vec!["background".to_owned()],
+            services_disabled: Vec::new(),
             display_profile: String::new(),
             mixins: Vec::new(),
             window_width: 1152,
@@ -49,6 +53,7 @@ impl Default for SystemConfig {
             window_scale: 3,
             target_fps: 60,
             language: "en".to_owned(),
+            theme: "classic".to_owned(),
             keybinds: BTreeMap::new(),
         }
     }
@@ -177,6 +182,42 @@ impl Default for ThemeConfig {
 }
 
 impl ThemeConfig {
+    /// Load the theme named in `system.toml`.
+    ///
+    /// Falls back down a chain -- named theme, then the single `theme.toml`, then the
+    /// built-in colors -- because a missing or broken theme must never be the reason a
+    /// desktop will not come up. Each step that had to fall back says so.
+    pub fn resolve(user_config: &Path, name: &str) -> Self {
+        let name = name.trim();
+        if !name.is_empty() {
+            let path = user_config.join("themes").join(format!("{name}.toml"));
+            if path.exists() {
+                return Self::load_or_default(&path);
+            }
+            eprintln!("retros: no theme called {name:?} in {}/themes; using theme.toml",
+                user_config.display());
+        }
+        Self::load_or_default(&user_config.join("theme.toml"))
+    }
+
+    /// Every theme the user could switch to, by name.
+    pub fn available(user_config: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(user_config.join("themes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "toml" {
+                    return None;
+                }
+                Some(path.file_stem()?.to_string_lossy().into_owned())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str(&text) {

@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     }
 
     let config = SystemConfig::load_or_default(&paths.system_toml());
-    let theme = ThemeConfig::load_or_default(&paths.theme_toml());
+    let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
 
 
     let registry = Registry::scan(&paths.packages, &paths.user_packages);
@@ -83,16 +83,9 @@ fn main() -> Result<()> {
         }
     }
 
-    // System furniture -- the wallpaper and anything else listed in system.toml -- comes
-    // up after the shell so it can already see the shell's published theme values.
-    for id in config.default_packages.clone() {
-        if id.trim().is_empty() {
-            continue;
-        }
-        if let Err(e) = system.launch(&id, "") {
-            eprintln!("retros: could not start the default package {id:?}: {e:#}");
-        }
-    }
+    // Services come up after the shell, in dependency order, so anything declaring
+    // `after = ["desktop-interface"]` can already see the shell's published state.
+    system.start_services();
 
     // Developer aid: `RETROS_LAUNCH=console,file-manager cargo run` opens packages at
     // boot without clicking through the launcher.

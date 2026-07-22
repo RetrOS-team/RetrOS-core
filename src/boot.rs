@@ -136,6 +136,12 @@ pub fn bootstrap(paths: &Paths) -> Result<Bootstrap> {
     }
 
     copy_defaults(&paths.configs_default, &paths.user_config)?;
+    // Themes are a directory rather than one file, so that switching between them is a
+    // one-word edit instead of an overwrite the user cannot undo.
+    copy_defaults(
+        &paths.configs_default.join("themes"),
+        &paths.user_config.join("themes"),
+    )?;
 
     // If `configs/default/` was missing or incomplete — a fresh clone without the config
     // files, say — write the built-in defaults so the user always has something to edit.
@@ -143,8 +149,12 @@ pub fn bootstrap(paths: &Paths) -> Result<Bootstrap> {
     if !system_toml.exists() {
         write_toml(&system_toml, &SystemConfig::default())?;
     }
+    // Only needed when the install shipped no themes at all: a bare theme.toml next to a
+    // populated themes/ directory is just a second place to look for the same thing.
     let theme_toml = paths.theme_toml();
-    if !theme_toml.exists() {
+    let themes_dir = paths.user_config.join("themes");
+    let has_themes = std::fs::read_dir(&themes_dir).is_ok_and(|mut d| d.next().is_some());
+    if !theme_toml.exists() && !has_themes {
         write_toml(&theme_toml, &ThemeConfig::default())?;
     }
     let sources = paths.rosur_sources_toml();
@@ -166,6 +176,7 @@ fn copy_defaults(from: &Path, to: &Path) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(from) else {
         return Ok(());
     };
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     for entry in entries.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -229,6 +240,7 @@ mod tests {
         assert!(paths.user_applications().is_dir());
         assert!(paths.shared_data().join("Documents").is_dir());
         assert!(paths.system_toml().is_file());
+        // With no themes shipped, the fallback single theme file is written instead.
         assert!(paths.theme_toml().is_file());
         assert!(paths.rosur_sources_toml().is_file());
     }

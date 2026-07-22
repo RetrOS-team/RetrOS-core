@@ -19,6 +19,7 @@ use crate::memory::MemoryStore;
 use crate::random::AppRandom;
 use crate::registry::Registry;
 use crate::runtime::{AppId, AppInfo};
+use crate::service::ServiceManager;
 use crate::settings::SettingsStore;
 use crate::time::Clock;
 
@@ -54,6 +55,7 @@ pub struct Kernel {
     /// Start-menu entries, rescanned when packages change rather than every frame.
     pub entries: DesktopEntries,
     pub settings: SettingsStore,
+    pub services: ServiceManager,
     pub compositor: Compositor,
     pub input: InputState,
     pub clock: Clock,
@@ -68,6 +70,12 @@ pub struct Kernel {
     pub quit: bool,
     /// Direct-to-screen drawing recorded this frame, replayed after compositing.
     pub screen_cmds: Vec<ScreenCmd>,
+    /// The system clipboard: one plain-text buffer shared by every package.
+    ///
+    /// System-wide rather than per-app, because a clipboard that does not cross app
+    /// boundaries is not a clipboard. It is readable without a permission for the same
+    /// reason shared memory is: that is what it is *for*. Nothing secret belongs in it.
+    pub clipboard: String,
     /// Name of the cursor the shell wants shown, e.g. `"default"` or `"resize-se"`.
     /// Reset to `"default"` every frame so a shell that stops asking stops getting it.
     pub cursor_shape: String,
@@ -96,6 +104,7 @@ impl Kernel {
         let compositor = Compositor::new(theme.chrome());
         let entries = DesktopEntries::scan(&paths.user_applications(), &registry);
         let settings = SettingsStore::new(&paths.user_config);
+        let services = ServiceManager::new(&config.services_disabled);
         let mut kernel = Self {
             paths,
             config,
@@ -103,6 +112,7 @@ impl Kernel {
             registry,
             entries,
             settings,
+            services,
             compositor,
             input: InputState::new(),
             clock: Clock::new(),
@@ -113,6 +123,7 @@ impl Kernel {
             screen,
             quit: false,
             screen_cmds: Vec::new(),
+            clipboard: String::new(),
             cursor_shape: "default".to_owned(),
             apps: BTreeMap::new(),
             next_app_id: 1,
@@ -179,6 +190,7 @@ impl Kernel {
         let id = self.next_app_id;
         self.next_app_id += 1;
 
+        let frame = self.clock.frame();
         let sandbox =
             Sandbox::new(&self.paths.user_data, &package_id, manifest.permissions.shared_fs);
         if let Err(e) = sandbox.ensure_root() {
@@ -197,8 +209,13 @@ impl Kernel {
                 rng: AppRandom::new(),
                 wake_at_frame: 0,
                 alive: true,
+                crashed: false,
                 args,
                 sprites: Vec::new(),
+                started_frame: frame,
+                ticks: 0,
+                tick_ms: 0.0,
+                tick_ms_peak: 0.0,
             },
         );
         id

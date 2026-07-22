@@ -17,10 +17,12 @@ pub mod input;
 pub mod kernel;
 pub mod manifest;
 pub mod memory;
+pub mod net;
 #[cfg(feature = "mixins")]
 pub mod mixin;
 pub mod random;
 pub mod registry;
+pub mod service;
 pub mod settings;
 pub mod runtime;
 pub mod system;
@@ -102,7 +104,7 @@ pub fn boot_system(root: &Path) -> Result<System> {
     boot::bootstrap(&paths)?;
 
     let config = SystemConfig::load_or_default(&paths.system_toml());
-    let theme = ThemeConfig::load_or_default(&paths.theme_toml());
+    let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
     let registry = Registry::scan(&paths.packages, &paths.user_packages);
     registry.report_problems();
 

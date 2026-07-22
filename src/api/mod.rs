@@ -96,6 +96,40 @@ pub struct MenuEntry {
     pub subcategory: String,
 }
 
+/// A running app, as seen by a task manager.
+#[derive(Debug, Clone)]
+pub struct AppStatus {
+    pub id: AppId,
+    pub package: String,
+    pub name: String,
+    pub title: String,
+    pub language: &'static str,
+    /// Frames it has been alive for.
+    pub uptime_frames: u64,
+    pub ticks: u64,
+    /// Rolling average and worst case of one tick, in milliseconds. Everything runs on
+    /// one thread, so this *is* the app's share of the frame.
+    pub tick_ms: f64,
+    pub tick_ms_peak: f64,
+    /// A floor on resident size, not a total: interpreter heaps cannot be measured from
+    /// here, so this counts only what the kernel holds on the app's behalf.
+    pub bytes: u64,
+    pub window: WindowId,
+    pub is_service: bool,
+}
+
+/// A service and what it is doing.
+#[derive(Debug, Clone)]
+pub struct ServiceInfo {
+    pub package: String,
+    pub description: String,
+    pub state: &'static str,
+    pub enabled: bool,
+    pub restart: &'static str,
+    pub restarts: u32,
+    pub last_error: String,
+}
+
 /// A window as seen through the window-management API.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowInfo {
@@ -842,6 +876,184 @@ impl Kernel {
         };
         let (package, args) = (entry.package.clone(), entry.args.clone());
         self.api_launch_package(app, &package, &args)
+    }
+
+    // ------------------------------------------------------------ clipboard --
+    //
+    // One plain-text buffer shared by every package: a clipboard that does not cross app
+    // boundaries is not a clipboard. Unrestricted for the same reason shared memory
+    // reads are -- crossing boundaries is the entire purpose -- so nothing secret
+    // belongs in it, which the sandbox documentation says out loud.
+
+    pub fn api_clipboard_get(&self) -> String {
+        self.clipboard.clone()
+    }
+
+    pub fn api_clipboard_set(&mut self, text: &str) {
+        // Bounded so a runaway loop copying its own buffer cannot exhaust memory.
+        const MAX: usize = 1 << 20;
+        self.clipboard = text.chars().take(MAX).collect();
+    }
+
+    // ----------------------------------------------------- process control --
+
+    fn require_processes(&self, app: AppId) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if info.manifest.permissions.process_manager {
+            Ok(())
+        } else {
+            Err(ApiError::PermissionDenied("process_manager"))
+        }
+    }
+
+    /// Every running app, with what it is costing.
+    pub fn api_list_apps(&self, app: AppId) -> ApiResult<Vec<AppStatus>> {
+        self.require_processes(app)?;
+        let frame = self.clock.frame();
+        Ok(self
+            .apps()
+            .map(|a| AppStatus {
+                id: a.id,
+                package: a.package_id.clone(),
+                name: a.manifest.display_name().to_owned(),
+                title: a
+                    .window
+                    .and_then(|w| self.compositor.get(w))
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default(),
+                language: a.manifest.kind().as_str(),
+                uptime_frames: frame.saturating_sub(a.started_frame),
+                ticks: a.ticks,
+                tick_ms: a.tick_ms,
+                tick_ms_peak: a.tick_ms_peak,
+                bytes: a.approximate_bytes(),
+                window: a.window.unwrap_or(0),
+                is_service: a.manifest.service.is_some(),
+            })
+            .collect())
+    }
+
+    /// Stop another running app. Queued like every other close, so the target is never
+    /// torn down while its own code is on the stack.
+    pub fn api_kill_app(&mut self, app: AppId, target: AppId) -> ApiResult<()> {
+        self.require_processes(app)?;
+        if target == app {
+            // Not forbidden, just pointless to route through here.
+            self.request_close(app);
+            return Ok(());
+        }
+        if self.app(target).is_none() {
+            return Err(ApiError::Invalid(format!("no running app with id {target}")));
+        }
+        self.request_close(target);
+        Ok(())
+    }
+
+    /// Stop every app of one package, addressed by name rather than by id -- what a
+    /// `pkill` wants. Returns how many were stopped.
+    pub fn api_kill_package(&mut self, app: AppId, package_id: &str) -> ApiResult<u32> {
+        self.require_processes(app)?;
+        let targets: Vec<AppId> =
+            self.apps().filter(|a| a.package_id == package_id).map(|a| a.id).collect();
+        let count = targets.len() as u32;
+        for id in targets {
+            self.request_close(id);
+        }
+        Ok(count)
+    }
+
+    // ------------------------------------------------------------- services --
+
+    fn require_services(&self, app: AppId) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if info.manifest.permissions.service_manager {
+            Ok(())
+        } else {
+            Err(ApiError::PermissionDenied("service_manager"))
+        }
+    }
+
+    pub fn api_service_list(&self, app: AppId) -> ApiResult<Vec<ServiceInfo>> {
+        self.require_services(app)?;
+        Ok(self
+            .services
+            .status(&self.registry)
+            .into_iter()
+            .map(|s| ServiceInfo {
+                package: s.package_id,
+                description: s.description,
+                state: s.state.as_str(),
+                enabled: s.enabled,
+                restart: s.restart.as_str(),
+                restarts: s.restarts,
+                last_error: s.last_error,
+            })
+            .collect())
+    }
+
+    pub fn api_service_start(&mut self, app: AppId, package_id: &str) -> ApiResult<()> {
+        self.require_services(app)?;
+        if self.registry.get(package_id).is_none() {
+            return Err(ApiError::NoSuchPackage(package_id.to_owned()));
+        }
+        // A manual start clears the restart history, so a service that gave up after a
+        // crash loop gets a full budget rather than dying again immediately.
+        self.services.reset_restarts(package_id);
+        self.request_launch(package_id.to_owned(), String::new(), app);
+        Ok(())
+    }
+
+    pub fn api_service_stop(&mut self, app: AppId, package_id: &str) -> ApiResult<()> {
+        self.require_services(app)?;
+        let Some(target) = self.app_by_package(package_id).map(|a| a.id) else {
+            return Err(ApiError::Invalid(format!("{package_id} is not running")));
+        };
+        // Record the intent *before* the close lands, or the restart policy undoes it.
+        self.services.request_stop(package_id);
+        self.request_close(target);
+        Ok(())
+    }
+
+    /// Turn a service on or off for future boots. Persisted immediately: a setting that
+    /// only survives if the system shuts down cleanly is not a setting.
+    pub fn api_service_enable(
+        &mut self,
+        app: AppId,
+        package_id: &str,
+        enabled: bool,
+    ) -> ApiResult<()> {
+        self.require_services(app)?;
+        if self.registry.get(package_id).is_none() {
+            return Err(ApiError::NoSuchPackage(package_id.to_owned()));
+        }
+        self.services.set_enabled(package_id, enabled);
+        self.config.services_disabled = self.services.disabled();
+        if let Err(e) = crate::config::write_toml(&self.paths.system_toml(), &self.config) {
+            return Err(ApiError::Other(format!("saving system.toml: {e:#}")));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- network --
+
+    /// Make an HTTP request. Requires `network`.
+    ///
+    /// Synchronous, with a short timeout, and that is a real limitation: the frame loop
+    /// stops while the request is in flight. An asynchronous version needs a job system
+    /// that does not exist yet, and a blocking call with a visible timeout is more
+    /// honest than a fake future that stalls the same amount.
+    pub fn api_http_request(
+        &self,
+        app: AppId,
+        method: &str,
+        url: &str,
+        body: &str,
+    ) -> ApiResult<(u16, String)> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if !info.manifest.permissions.network {
+            return Err(ApiError::PermissionDenied("network"));
+        }
+        crate::net::request(method, url, body).map_err(|e| ApiError::Other(format!("{e:#}")))
     }
 
     // ---------------------------------------------------- window management --

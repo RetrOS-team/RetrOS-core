@@ -26,8 +26,8 @@ fn main() -> anyhow::Result<()> {
     if !boot_package.is_empty() {
         system.launch(&boot_package, "")?;
     }
-    let defaults = system.kernel.borrow().config.default_packages.clone();
-    for id in defaults.iter().chain(extra.iter()) {
+    system.start_services();
+    for id in &extra {
         if let Err(e) = system.launch(id, "") {
             eprintln!("screenshot: could not launch {id}: {e:#}");
         }

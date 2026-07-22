@@ -369,6 +369,88 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
     }
     get_mut!("launch_entry", |k, id: String| k.api_launch_entry(app, &id).map_err(to_lua)?);
 
+    // ---- clipboard (system-wide, no permission: crossing apps is the point)
+    get!("clipboard_get", |k, | k.api_clipboard_get());
+    get_mut!("clipboard_set", |k, text: String| k.api_clipboard_set(&text));
+
+    // ---- processes (requires permissions.process_manager)
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "list_apps",
+            lua.create_function(move |lua, ()| {
+                let apps = kernel.borrow().api_list_apps(app).map_err(to_lua)?;
+                let out = lua.create_table()?;
+                for (i, a) in apps.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("id", a.id)?;
+                    item.set("package", a.package.clone())?;
+                    item.set("name", a.name.clone())?;
+                    item.set("title", a.title.clone())?;
+                    item.set("language", a.language)?;
+                    item.set("uptime_frames", a.uptime_frames)?;
+                    item.set("ticks", a.ticks)?;
+                    item.set("tick_ms", a.tick_ms)?;
+                    item.set("tick_ms_peak", a.tick_ms_peak)?;
+                    item.set("bytes", a.bytes)?;
+                    item.set("window", a.window)?;
+                    item.set("is_service", a.is_service)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    get_mut!("kill_app", |k, id: u32| k.api_kill_app(app, id).map_err(to_lua)?);
+    get_mut!("kill_package", |k, id: String| k.api_kill_package(app, &id).map_err(to_lua)?);
+
+    // ---- services (requires permissions.service_manager)
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "service_list",
+            lua.create_function(move |lua, ()| {
+                let services = kernel.borrow().api_service_list(app).map_err(to_lua)?;
+                let out = lua.create_table()?;
+                for (i, s) in services.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("package", s.package.clone())?;
+                    item.set("description", s.description.clone())?;
+                    item.set("state", s.state)?;
+                    item.set("enabled", s.enabled)?;
+                    item.set("restart", s.restart)?;
+                    item.set("restarts", s.restarts)?;
+                    item.set("last_error", s.last_error.clone())?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    get_mut!("service_start", |k, id: String| k.api_service_start(app, &id).map_err(to_lua)?);
+    get_mut!("service_stop", |k, id: String| k.api_service_stop(app, &id).map_err(to_lua)?);
+    get_mut!("service_enable", |k, id: String, on: bool| k
+        .api_service_enable(app, &id, on)
+        .map_err(to_lua)?);
+
+    // ---- network (requires permissions.network)
+    {
+        // Returns status and body as two values, so a caller can act on a 404 without
+        // parsing an error string.
+        let kernel = kernel.clone();
+        t.set(
+            "http_request",
+            lua.create_function(
+                move |_, (method, url, body): (String, String, Option<String>)| {
+                    kernel
+                        .borrow()
+                        .api_http_request(app, &method, &url, body.as_deref().unwrap_or(""))
+                        .map_err(to_lua)
+                },
+            )?,
+        )?;
+    }
+
     // ---- window management (requires permissions.window_manager)
     {
         let kernel = kernel.clone();

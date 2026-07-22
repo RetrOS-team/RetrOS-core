@@ -51,9 +51,48 @@ pub struct AppInfo {
     pub wake_at_frame: u64,
     /// Set when the app calls `close()`/`exit()` or its host errors out.
     pub alive: bool,
+    /// Set when the app was stopped because its code failed, rather than because it
+    /// asked to stop. The restart policy needs to tell those apart.
+    pub crashed: bool,
     /// Arguments handed over by `launch_package`, readable as `mem_get("args")`.
     pub args: String,
     pub sprites: Vec<FrameBuffer>,
+    /// Frame the app was launched on, so a process monitor can show an uptime.
+    pub started_frame: u64,
+    /// How many ticks it has run, and a rolling average of how long one takes.
+    ///
+    /// This is the only honest "CPU" figure available here: everything runs on one
+    /// thread, so an app's cost *is* the wall-clock time its tick occupies.
+    pub ticks: u64,
+    pub tick_ms: f64,
+    /// Peak of the same average, which is what actually explains a stutter -- a mean
+    /// over a whole session hides the one frame that took 80ms.
+    pub tick_ms_peak: f64,
+}
+
+impl AppInfo {
+    /// Fold one tick's duration into the rolling average.
+    ///
+    /// An exponential average rather than a window: it needs one float instead of a
+    /// ring buffer, and a process monitor wants "what is it doing now" anyway.
+    pub fn record_tick(&mut self, ms: f64) {
+        const SMOOTHING: f64 = 0.1;
+        self.ticks += 1;
+        self.tick_ms += (ms - self.tick_ms) * SMOOTHING;
+        if ms > self.tick_ms_peak {
+            self.tick_ms_peak = ms;
+        }
+    }
+
+    /// A rough resident size: the app's sprites plus whatever it has stored. Interpreter
+    /// heaps are not measurable from here, so this is a floor, not a total -- and it is
+    /// labelled that way wherever it is shown.
+    pub fn approximate_bytes(&self) -> u64 {
+        self.sprites
+            .iter()
+            .map(|s| s.width() as u64 * s.height() as u64 * 4)
+            .sum()
+    }
 }
 
 impl AppInfo {
@@ -165,8 +204,13 @@ mod tests {
             rng: AppRandom::from_seed(0),
             wake_at_frame: 0,
             alive: true,
+            crashed: false,
             args: String::new(),
             sprites: Vec::new(),
+            started_frame: 0,
+            ticks: 0,
+            tick_ms: 0.0,
+            tick_ms_peak: 0.0,
         }
     }
 
