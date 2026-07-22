@@ -111,6 +111,12 @@ impl OptionDef {
                 }
             }
             OptionType::Color => {
+                // Empty is legal and means "unset": a package that wants to follow the
+                // theme unless the user overrides it has no other way to say so, and the
+                // alternative -- a magic sentinel colour -- is worse.
+                if value.trim().is_empty() {
+                    return Ok(String::new());
+                }
                 let hex = value.trim().trim_start_matches('#');
                 if matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
                     Ok(format!("#{hex}"))
@@ -331,6 +337,8 @@ mod tests {
         assert!(store.set("background", &s, "opacity", "500").is_err());
         assert!(store.set("background", &s, "opacity", "not a number").is_err());
         assert!(store.set("background", &s, "tint", "puce").is_err());
+        // ...but an empty color is "unset", not an error.
+        assert_eq!(store.set("background", &s, "tint", "").unwrap(), "");
         // Undeclared keys are refused rather than silently stored.
         assert!(store.set("background", &s, "made-up", "x").is_err());
     }
