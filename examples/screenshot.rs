@@ -27,8 +27,11 @@ fn main() -> anyhow::Result<()> {
         system.launch(&boot_package, "")?;
     }
     system.start_services();
-    for id in &extra {
-        if let Err(e) = system.launch(id, "") {
+    // `console` or `text-editor:shared/Documents/notes.txt` -- arguments after a colon,
+    // because a screenshot of an editor with nothing open shows nothing worth seeing.
+    for spec in &extra {
+        let (id, args) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
+        if let Err(e) = system.launch(id, args) {
             eprintln!("screenshot: could not launch {id}: {e:#}");
         }
     }
