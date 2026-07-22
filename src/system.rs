@@ -223,8 +223,15 @@ impl System {
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             self.apps.push(app);
 
-            if let Some(info) = self.kernel.borrow_mut().app_mut(id) {
-                info.record_tick(elapsed);
+            {
+                let mut kernel = self.kernel.borrow_mut();
+                if let Some(info) = kernel.app_mut(id) {
+                    info.record_tick(elapsed);
+                }
+                // Deferred layers land now, before anything else can look at the window,
+                // and the app's clip and layer selection are cleared so neither can leak
+                // into the next frame.
+                kernel.flush_layers(id);
             }
 
             if let Err(e) = result {

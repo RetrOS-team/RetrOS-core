@@ -68,6 +68,10 @@ pub struct Kernel {
     pub screen: (u32, u32),
     /// Set by `exit()`; the frame loop shuts down at the end of the frame.
     pub quit: bool,
+    /// Set by `reboot()`. The frame loop tears every app down and brings the system back
+    /// up in place, without leaving the process -- which is what makes a config change
+    /// that needs a restart cost a second rather than a relaunch.
+    pub reboot: bool,
     /// Direct-to-screen drawing recorded this frame, replayed after compositing.
     pub screen_cmds: Vec<ScreenCmd>,
     /// The system clipboard: one plain-text buffer shared by every package.
@@ -122,6 +126,7 @@ impl Kernel {
             display,
             screen,
             quit: false,
+            reboot: false,
             screen_cmds: Vec::new(),
             clipboard: String::new(),
             cursor_shape: "default".to_owned(),
@@ -232,6 +237,9 @@ impl Kernel {
                 crashed: false,
                 args,
                 sprites: Vec::new(),
+                clip_stack: Vec::new(),
+                layer: 0,
+                layers: BTreeMap::new(),
                 started_frame: frame,
                 ticks: 0,
                 tick_ms: 0.0,

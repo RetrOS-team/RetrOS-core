@@ -101,6 +101,24 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
         )?;
     }
 
+    // ---- clipping and layering
+    get_mut!("clip_push", |k, x: i32, y: i32, w: u32, h: u32| k
+        .api_clip_push(app, x, y, w, h)
+        .map_err(to_lua)?);
+    get_mut!("clip_pop", |k, | k.api_clip_pop(app).map_err(to_lua)?);
+    get_mut!("clip_reset", |k, | k.api_clip_reset(app).map_err(to_lua)?);
+    get!("clip_rect", |k, | k.api_clip_rect(app));
+    get_mut!("layer", |k, n: u32| k.api_layer(app, n).map_err(to_lua)?);
+    get!("current_layer", |k, | k.api_current_layer(app));
+
+    // ---- power (requires permissions.power)
+    get_mut!("shutdown", |k, | k.api_shutdown(app).map_err(to_lua)?);
+    get_mut!("reboot", |k, | k.api_reboot(app).map_err(to_lua)?);
+
+    // ---- host handoff (requires permissions.host_open)
+    get!("host_open", |k, path: String| k.api_host_open(app, &path).map_err(to_lua)?);
+    get!("host_path", |k, path: String| k.api_host_path(app, &path).map_err(to_lua)?);
+
     // ---- direct to screen (requires permissions.direct_screen)
     get_mut!("screen_pixel", |k, x: i32, y: i32, color: u32| k
         .api_screen_pixel(app, x, y, color)

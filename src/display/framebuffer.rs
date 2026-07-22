@@ -10,12 +10,57 @@ pub struct FrameBuffer {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    /// Half-open `[x0, x1) x [y0, y1)` region drawing is confined to.
+    ///
+    /// Every primitive respects it, so a caller can hand a scrolling pane's rectangle to
+    /// the buffer once instead of clamping every string and rectangle itself -- which is
+    /// what apps were doing, badly: the previous answer to "this row is half off the
+    /// edge" was to not draw the row at all.
+    clip: (i32, i32, i32, i32),
 }
 
 impl FrameBuffer {
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
-        Self { width, height, pixels: vec![0xFF00_0000; (width * height) as usize] }
+        Self {
+            width,
+            height,
+            pixels: vec![0xFF00_0000; (width * height) as usize],
+            clip: (0, 0, width as i32, height as i32),
+        }
+    }
+
+    /// Confine drawing to a rectangle, intersected with whatever is already in force so a
+    /// nested clip can only ever shrink the region -- a child pane must not be able to
+    /// escape its parent by asking for a bigger one.
+    pub fn set_clip(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        self.clip = (
+            x.max(cx0),
+            y.max(cy0),
+            (x + w as i32).min(cx1),
+            (y + h as i32).min(cy1),
+        );
+    }
+
+    /// Replace the clip outright, clamped to the buffer. Used when restoring a saved one.
+    pub fn reset_clip_to(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.clip = (
+            x.max(0),
+            y.max(0),
+            (x + w as i32).min(self.width as i32),
+            (y + h as i32).min(self.height as i32),
+        );
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip = (0, 0, self.width as i32, self.height as i32);
+    }
+
+    /// The clip as `(x, y, w, h)`, clamped to non-negative sizes.
+    pub fn clip(&self) -> (i32, i32, u32, u32) {
+        let (x0, y0, x1, y1) = self.clip;
+        (x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
     }
 
     pub fn width(&self) -> u32 {
@@ -44,15 +89,24 @@ impl FrameBuffer {
         self.height = height;
         self.pixels.clear();
         self.pixels.resize((width * height) as usize, 0xFF00_0000);
+        self.reset_clip();
     }
 
+    /// Fill the *clipped* region. Clearing while a clip is in force fills only that
+    /// rectangle, which is what makes a clip usable for a scrolling pane.
     pub fn clear(&mut self, color: u32) {
-        self.pixels.fill(color);
+        let (x, y, w, h) = self.clip();
+        if w == self.width && h == self.height {
+            self.pixels.fill(color);
+        } else {
+            self.draw_rect(x, y, w as i32, h as i32, color, true);
+        }
     }
 
     #[inline]
     fn index(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        let (x0, y0, x1, y1) = self.clip;
+        if x < x0 || y < y0 || x >= x1 || y >= y1 {
             return None;
         }
         Some(y as usize * self.width as usize + x as usize)
@@ -74,9 +128,14 @@ impl FrameBuffer {
         }
     }
 
+    /// Read a pixel. Deliberately ignores the clip: clipping restricts *drawing*, and a
+    /// sampler that honoured it would make `blit_scaled` read zeroes from its own source.
     #[inline]
     pub fn get_pixel(&self, x: i32, y: i32) -> u32 {
-        self.index(x, y).map_or(0, |i| self.pixels[i])
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return 0;
+        }
+        self.pixels[y as usize * self.width as usize + x as usize]
     }
 
     pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, filled: bool) {
@@ -85,10 +144,11 @@ impl FrameBuffer {
         }
         if filled {
             // Clip once, then write spans directly instead of per-pixel bounds checks.
-            let x0 = x.max(0);
-            let y0 = y.max(0);
-            let x1 = (x + w).min(self.width as i32);
-            let y1 = (y + h).min(self.height as i32);
+            let (cx0, cy0, cx1, cy1) = self.clip;
+            let x0 = x.max(cx0);
+            let y0 = y.max(cy0);
+            let x1 = (x + w).min(cx1);
+            let y1 = (y + h).min(cy1);
             if x0 >= x1 || y0 >= y1 {
                 return;
             }
@@ -174,10 +234,11 @@ impl FrameBuffer {
         // Clip once, then work on whole rows. The obvious per-pixel version re-checks
         // bounds for every one of ~300k pixels per full-screen blit, and at 60fps with
         // several stacked windows that alone was most of a frame.
-        let x0 = dst_x.max(0);
-        let y0 = dst_y.max(0);
-        let x1 = (dst_x + w.min(src.width.saturating_sub(src_x)) as i32).min(self.width as i32);
-        let y1 = (dst_y + h.min(src.height.saturating_sub(src_y)) as i32).min(self.height as i32);
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = dst_x.max(cx0);
+        let y0 = dst_y.max(cy0);
+        let x1 = (dst_x + w.min(src.width.saturating_sub(src_x)) as i32).min(cx1);
+        let y1 = (dst_y + h.min(src.height.saturating_sub(src_y)) as i32).min(cy1);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -234,6 +295,7 @@ impl FrameBuffer {
         // source row into a scratch row and then copying that row `scale` times replaces
         // ~1.2M float multiplies and per-pixel bounds checks with a handful of memcpys.
         if !smooth
+            && self.clip == (0, 0, self.width as i32, self.height as i32)
             && dst_w % src.width == 0
             && dst_h % src.height == 0
             && dst_x >= 0
@@ -273,12 +335,13 @@ impl FrameBuffer {
                     continue;
                 }
                 let sx_f = (col as f32 + 0.5) * x_ratio - 0.5;
+                let Some(index) = self.index(dx, dy) else { continue };
                 let color = if smooth {
                     src.sample_bilinear(sx_f, sy_f)
                 } else {
                     src.get_pixel(sx_f.round() as i32, sy_f.round() as i32)
                 };
-                self.pixels[dy as usize * self.width as usize + dx as usize] = color;
+                self.pixels[index] = color;
             }
         }
     }
@@ -335,6 +398,60 @@ mod tests {
         let px = fb.get_pixel(0, 0);
         let r = (px >> 16) & 0xFF;
         assert!((126..=130).contains(&r), "expected ~128, got {r}");
+    }
+
+    #[test]
+    fn a_clip_confines_every_primitive() {
+        let mut fb = FrameBuffer::new(10, 10);
+        fb.clear(0xFF00_0000);
+        fb.set_clip(2, 2, 3, 3);
+
+        fb.draw_rect(0, 0, 10, 10, 0xFFFF_0000, true);
+        assert_eq!(fb.get_pixel(1, 1), 0xFF00_0000, "outside the clip is untouched");
+        assert_eq!(fb.get_pixel(2, 2), 0xFFFF_0000);
+        assert_eq!(fb.get_pixel(4, 4), 0xFFFF_0000);
+        assert_eq!(fb.get_pixel(5, 5), 0xFF00_0000, "the far edge is exclusive");
+
+        fb.draw_pixel(0, 0, 0xFF00_FF00);
+        assert_eq!(fb.get_pixel(0, 0), 0xFF00_0000);
+
+        fb.draw_line(0, 3, 9, 3, 0xFF00_00FF);
+        assert_eq!(fb.get_pixel(0, 3), 0xFF00_0000);
+        assert_eq!(fb.get_pixel(3, 3), 0xFF00_00FF);
+    }
+
+    #[test]
+    fn clips_only_ever_shrink() {
+        let mut fb = FrameBuffer::new(10, 10);
+        fb.set_clip(2, 2, 4, 4);
+        // A nested clip asking for more must not get it: a child pane escaping its
+        // parent is the bug clipping exists to prevent.
+        fb.set_clip(0, 0, 10, 10);
+        assert_eq!(fb.clip(), (2, 2, 4, 4));
+        fb.reset_clip();
+        assert_eq!(fb.clip(), (0, 0, 10, 10));
+    }
+
+    #[test]
+    fn clearing_fills_only_the_clipped_region() {
+        let mut fb = FrameBuffer::new(6, 6);
+        fb.clear(0xFF00_0000);
+        fb.set_clip(1, 1, 2, 2);
+        fb.clear(0xFFFF_FFFF);
+        assert_eq!(fb.get_pixel(1, 1), 0xFFFF_FFFF);
+        assert_eq!(fb.get_pixel(3, 3), 0xFF00_0000);
+    }
+
+    #[test]
+    fn a_clipped_blit_is_cut_to_the_region() {
+        let mut src = FrameBuffer::new(4, 4);
+        src.clear(0xFFFF_0000);
+        let mut fb = FrameBuffer::new(8, 8);
+        fb.clear(0xFF00_0000);
+        fb.set_clip(0, 0, 2, 2);
+        fb.blit(&src, 0, 0);
+        assert_eq!(fb.get_pixel(1, 1), 0xFFFF_0000);
+        assert_eq!(fb.get_pixel(2, 2), 0xFF00_0000);
     }
 
     #[test]

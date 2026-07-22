@@ -18,6 +18,7 @@ pub mod rust_bindings;
 use thiserror::Error;
 
 use crate::display::window::{Rect, WindowId, WindowState};
+use crate::display::{DrawOp, RecordedOp};
 use crate::display::FrameBuffer;
 use crate::fs::{Entry, FsError};
 use crate::input::Button;
@@ -262,19 +263,151 @@ impl Kernel {
 
     // -------------------------------------------------------------- display --
 
-    /// Run `f` against this app's window buffer.
+    /// Run `f` against this app's window buffer, with the app's current clip applied.
     fn with_buffer<T>(&mut self, app: AppId, f: impl FnOnce(&mut FrameBuffer) -> T) -> ApiResult<T> {
         let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let clip = self.app(app).and_then(|a| a.clip_stack.last().copied());
         let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
-        Ok(f(&mut window.buffer))
+        match clip {
+            Some(r) => window.buffer.reset_clip_to(r.x, r.y, r.w, r.h),
+            None => window.buffer.reset_clip(),
+        }
+        let out = f(&mut window.buffer);
+        window.buffer.reset_clip();
+        Ok(out)
+    }
+
+    /// The clip an operation issued right now would be drawn under.
+    fn current_clip(&self, app: AppId) -> Rect {
+        if let Some(r) = self.app(app).and_then(|a| a.clip_stack.last().copied()) {
+            return r;
+        }
+        let (w, h) = self
+            .window_of(app)
+            .and_then(|id| self.compositor.get(id))
+            .map(|win| (win.width(), win.height()))
+            .unwrap_or((0, 0));
+        Rect { x: 0, y: 0, w, h }
+    }
+
+    /// Draw now, or record for later if the app has selected a layer.
+    ///
+    /// This is the single gate every drawing call goes through, which is what makes
+    /// layering a property of the engine rather than something each package reimplements.
+    fn emit(&mut self, app: AppId, op: DrawOp) -> ApiResult<()> {
+        let layer = self.app(app).map(|a| a.layer).unwrap_or(0);
+        if layer == 0 {
+            let font = self.font.clone();
+            let sprites = self.app(app).map(|a| a.sprites.clone()).unwrap_or_default();
+            return self.with_buffer(app, |b| op.apply(b, &font, &sprites));
+        }
+
+        // A layer that grows without bound is a leaking app, not a drawing: cap it and
+        // drop the excess rather than letting one frame exhaust memory.
+        const MAX_OPS_PER_LAYER: usize = 100_000;
+        let clip = self.current_clip(app);
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        let ops = info.layers.entry(layer).or_default();
+        if ops.len() < MAX_OPS_PER_LAYER {
+            ops.push(RecordedOp { clip, op });
+        }
+        Ok(())
+    }
+
+    /// Confine drawing to a rectangle, in window coordinates.
+    ///
+    /// Nested clips intersect, so a pane can never draw outside its parent. The stack is
+    /// emptied at the end of every tick: an app that forgets to pop cannot leave the next
+    /// frame drawing into a sliver.
+    pub fn api_clip_push(&mut self, app: AppId, x: i32, y: i32, w: u32, h: u32) -> ApiResult<()> {
+        const MAX_DEPTH: usize = 64;
+        let current = self.current_clip(app);
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        if info.clip_stack.len() >= MAX_DEPTH {
+            return Err(ApiError::Invalid("clip stack is too deep".into()));
+        }
+        // Intersect with what is already in force.
+        let x0 = x.max(current.x);
+        let y0 = y.max(current.y);
+        let x1 = (x + w as i32).min(current.x + current.w as i32);
+        let y1 = (y + h as i32).min(current.y + current.h as i32);
+        info.clip_stack.push(Rect {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(0) as u32,
+            h: (y1 - y0).max(0) as u32,
+        });
+        Ok(())
+    }
+
+    pub fn api_clip_pop(&mut self, app: AppId) -> ApiResult<()> {
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        info.clip_stack.pop();
+        Ok(())
+    }
+
+    pub fn api_clip_reset(&mut self, app: AppId) -> ApiResult<()> {
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        info.clip_stack.clear();
+        Ok(())
+    }
+
+    /// The clip in force, as `(x, y, w, h)`.
+    pub fn api_clip_rect(&self, app: AppId) -> (i32, i32, u32, u32) {
+        let r = self.current_clip(app);
+        (r.x, r.y, r.w, r.h)
+    }
+
+    /// Select the layer subsequent drawing goes to.
+    ///
+    /// 0 draws immediately, as it always has. Anything higher is recorded and replayed
+    /// after the tick, in ascending layer order -- which is how a drop-down or a modal
+    /// dialog lands above widgets that are declared after it.
+    pub fn api_layer(&mut self, app: AppId, layer: u32) -> ApiResult<()> {
+        const MAX_LAYER: u32 = 64;
+        if layer > MAX_LAYER {
+            return Err(ApiError::Invalid(format!("layer must be 0..={MAX_LAYER}")));
+        }
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        info.layer = layer;
+        Ok(())
+    }
+
+    pub fn api_current_layer(&self, app: AppId) -> u32 {
+        self.app(app).map(|a| a.layer).unwrap_or(0)
+    }
+
+    /// Replay this app's deferred layers into its window, then reset its draw state.
+    ///
+    /// Called by the frame loop the moment a tick returns, so an app cannot see a
+    /// half-flushed window and cannot carry a clip or a layer selection into the next
+    /// frame.
+    pub fn flush_layers(&mut self, app: AppId) {
+        let (layers, sprites) = match self.app_mut(app) {
+            Some(info) => {
+                info.clip_stack.clear();
+                info.layer = 0;
+                (std::mem::take(&mut info.layers), info.sprites.clone())
+            }
+            None => return,
+        };
+        if layers.is_empty() {
+            return;
+        }
+        let font = self.font.clone();
+        let Some(window_id) = self.window_of(app) else { return };
+        let Some(window) = self.compositor.get_mut(window_id) else { return };
+        for (_, ops) in layers {
+            crate::display::draw::replay(&ops, &mut window.buffer, &font, &sprites);
+        }
     }
 
     pub fn api_clear(&mut self, app: AppId, color: u32) -> ApiResult<()> {
-        self.with_buffer(app, |b| b.clear(color))
+        self.emit(app, DrawOp::Clear { color })
     }
 
     pub fn api_draw_pixel(&mut self, app: AppId, x: i32, y: i32, color: u32) -> ApiResult<()> {
-        self.with_buffer(app, |b| b.draw_pixel(x, y, color))
+        self.emit(app, DrawOp::Pixel { x, y, color })
     }
 
     pub fn api_draw_rect(
@@ -287,7 +420,7 @@ impl Kernel {
         color: u32,
         filled: bool,
     ) -> ApiResult<()> {
-        self.with_buffer(app, |b| b.draw_rect(x, y, w, h, color, filled))
+        self.emit(app, DrawOp::Rect { x, y, w, h, color, filled })
     }
 
     pub fn api_draw_line(
@@ -299,7 +432,7 @@ impl Kernel {
         y1: i32,
         color: u32,
     ) -> ApiResult<()> {
-        self.with_buffer(app, |b| b.draw_line(x0, y0, x1, y1, color))
+        self.emit(app, DrawOp::Line { x0, y0, x1, y1, color })
     }
 
     pub fn api_draw_text(
@@ -310,12 +443,7 @@ impl Kernel {
         text: &str,
         color: u32,
     ) -> ApiResult<()> {
-        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
-        // Split the borrow: the font lives on the kernel, the buffer on the window.
-        let font = self.font.clone();
-        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
-        window.buffer.draw_text(x, y, text, color, &font);
-        Ok(())
+        self.emit(app, DrawOp::Text { x, y, text: text.to_owned(), color })
     }
 
     /// Size of a string in pixels, so apps can centre and wrap text themselves.
@@ -365,16 +493,13 @@ impl Kernel {
         y: i32,
         sprite: SpriteId,
     ) -> ApiResult<()> {
-        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        // Checked here rather than at replay time: an unknown sprite id is a bug in the
+        // caller, and it should hear about it on the call that made it.
         let info = self.app(app).ok_or(ApiError::NoWindow)?;
-        let sprite = info
-            .sprites
-            .get(sprite as usize)
-            .ok_or(ApiError::NoSuchSprite(sprite))?
-            .clone();
-        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
-        window.buffer.blit(&sprite, x, y);
-        Ok(())
+        if info.sprites.get(sprite as usize).is_none() {
+            return Err(ApiError::NoSuchSprite(sprite));
+        }
+        self.emit(app, DrawOp::Sprite { sprite, x, y })
     }
 
     /// The whole screen's size in logical pixels.
@@ -945,6 +1070,81 @@ impl Kernel {
         };
         let (package, args) = (entry.package.clone(), entry.args.clone());
         self.api_launch_package(app, &package, &args)
+    }
+
+    // ---------------------------------------------------------------- power --
+
+    fn require_power(&self, app: AppId) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if info.manifest.permissions.power {
+            Ok(())
+        } else {
+            Err(ApiError::PermissionDenied("power"))
+        }
+    }
+
+    /// Shut RetrOS down: every app is given its `shutdown` before the process exits.
+    pub fn api_shutdown(&mut self, app: AppId) -> ApiResult<()> {
+        self.require_power(app)?;
+        self.quit = true;
+        Ok(())
+    }
+
+    /// Restart in place: tear every app down and boot again without leaving the process.
+    ///
+    /// In place rather than re-executing the binary, because that is what makes it useful
+    /// -- config that only applies at boot (the theme, the display profile, the shell)
+    /// costs a second instead of a relaunch from a terminal the user may not have open.
+    pub fn api_reboot(&mut self, app: AppId) -> ApiResult<()> {
+        self.require_power(app)?;
+        self.reboot = true;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ host open --
+
+    /// Ask the *host* operating system to open one of this app's paths.
+    ///
+    /// Deliberately narrow. The path is resolved through the caller's own sandbox first,
+    /// so a package can only ever hand over a file or directory it can already read, and
+    /// nothing else -- passing `/etc/shadow` fails in the sandbox, not in the shell. What
+    /// the host does with it afterwards is the host's policy, which is exactly why this
+    /// needs its own permission.
+    pub fn api_host_open(&self, app: AppId, path: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if !info.manifest.permissions.host_open {
+            return Err(ApiError::PermissionDenied("host_open"));
+        }
+        let real = info.sandbox.resolve(path)?;
+        if !real.exists() {
+            return Err(ApiError::Invalid(format!("{path} does not exist")));
+        }
+
+        // The opener differs per platform and none of them are guaranteed present, which
+        // is why the caller is told which one was tried when it fails.
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+
+        std::process::Command::new(opener)
+            .arg(&real)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| ApiError::Other(format!("running {opener}: {e}")))
+    }
+
+    /// The host path behind a sandbox path, so a package can show the user where a file
+    /// actually is. Same permission: it is the same disclosure, without the launch.
+    pub fn api_host_path(&self, app: AppId, path: &str) -> ApiResult<String> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if !info.manifest.permissions.host_open {
+            return Err(ApiError::PermissionDenied("host_open"));
+        }
+        Ok(info.sandbox.resolve(path)?.display().to_string())
     }
 
     // ------------------------------------------------------------ clipboard --

@@ -57,6 +57,12 @@ pub struct AppInfo {
     /// Arguments handed over by `launch_package`, readable as `mem_get("args")`.
     pub args: String,
     pub sprites: Vec<FrameBuffer>,
+    /// Saved clip rectangles, innermost last. Empty means "the whole window".
+    pub clip_stack: Vec<crate::display::Rect>,
+    /// Which layer drawing currently goes to. 0 draws straight through.
+    pub layer: u32,
+    /// Recorded operations per layer, replayed in ascending order after the tick.
+    pub layers: std::collections::BTreeMap<u32, Vec<crate::display::RecordedOp>>,
     /// Frame the app was launched on, so a process monitor can show an uptime.
     pub started_frame: u64,
     /// How many ticks it has run, and a rolling average of how long one takes.
@@ -207,6 +213,9 @@ mod tests {
             crashed: false,
             args: String::new(),
             sprites: Vec::new(),
+            clip_stack: Vec::new(),
+            layer: 0,
+            layers: std::collections::BTreeMap::new(),
             started_frame: 0,
             ticks: 0,
             tick_ms: 0.0,

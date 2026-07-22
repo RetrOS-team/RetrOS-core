@@ -74,28 +74,7 @@ fn main() -> Result<()> {
         (fb_w, fb_h),
     );
     let mut system = System::new(kernel)?;
-
-    let boot_package = config.boot_package.clone();
-    if !boot_package.is_empty() {
-        if let Err(e) = system.launch(&boot_package, "") {
-            eprintln!("retros: could not launch the boot package {boot_package:?}: {e:#}");
-            eprintln!("retros: continuing with an empty desktop");
-        }
-    }
-
-    // Services come up after the shell, in dependency order, so anything declaring
-    // `after = ["desktop-interface"]` can already see the shell's published state.
-    system.start_services();
-
-    // Developer aid: `RETROS_LAUNCH=console,file-manager cargo run` opens packages at
-    // boot without clicking through the launcher.
-    if let Ok(extra) = std::env::var("RETROS_LAUNCH") {
-        for id in extra.split(',').map(str::trim).filter(|id| !id.is_empty()) {
-            if let Err(e) = system.launch(id, "") {
-                eprintln!("retros: RETROS_LAUNCH could not start {id}: {e:#}");
-            }
-        }
-    }
+    start_everything(&mut system);
 
     let event_loop = EventLoop::new().context("creating the event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -116,6 +95,35 @@ fn main() -> Result<()> {
     event_loop.run_app(&mut app).context("running the event loop")?;
     app.system.shutdown_all();
     Ok(())
+}
+
+/// Launch the shell, then the services, then whatever `RETROS_LAUNCH` names.
+///
+/// Split out of `main` because `reboot` runs exactly this again against a freshly built
+/// system -- if the two paths were separate they would drift, and a reboot would come
+/// back subtly unlike a cold start.
+fn start_everything(system: &mut System) {
+    let boot_package = system.kernel.borrow().config.boot_package.clone();
+    if !boot_package.is_empty() {
+        if let Err(e) = system.launch(&boot_package, "") {
+            eprintln!("retros: could not launch the boot package {boot_package:?}: {e:#}");
+            eprintln!("retros: continuing with an empty desktop");
+        }
+    }
+
+    // Services come up after the shell, in dependency order, so anything declaring
+    // `after = ["desktop-interface"]` can already see the shell's published state.
+    system.start_services();
+
+    // Developer aid: `RETROS_LAUNCH=console,file-manager cargo run` opens packages at
+    // boot without clicking through the launcher.
+    if let Ok(extra) = std::env::var("RETROS_LAUNCH") {
+        for id in extra.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            if let Err(e) = system.launch(id, "") {
+                eprintln!("retros: RETROS_LAUNCH could not start {id}: {e:#}");
+            }
+        }
+    }
 }
 
 /// How the logical framebuffer maps onto the host window.
@@ -233,8 +241,64 @@ impl RetrOsApp {
         // events arrives.
         self.system.kernel.borrow_mut().input.begin_frame();
 
-        if self.system.kernel.borrow().quit {
+        if self.system.kernel.borrow().reboot {
+            self.reboot();
+        } else if self.system.kernel.borrow().quit {
             self.system.shutdown_all();
+        }
+    }
+
+    /// Restart the whole system in place.
+    ///
+    /// Everything is rebuilt from disk -- config, theme, registry, display profile, font,
+    /// cursors -- so a reboot picks up exactly the changes a cold start would. The host
+    /// window and the event loop survive, which is the entire point: the user gets the
+    /// new theme without going back to a terminal.
+    fn reboot(&mut self) {
+        println!("retros: rebooting");
+        self.system.shutdown_all();
+
+        let paths = Paths::from_root(boot::locate_root());
+        if let Err(e) = boot::bootstrap(&paths) {
+            eprintln!("retros: reboot could not prepare {}: {e:#}", paths.user.display());
+            return;
+        }
+
+        let config = SystemConfig::load_or_default(&paths.system_toml());
+        let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
+        let registry = Registry::scan(&paths.packages, &paths.user_packages);
+        registry.report_problems();
+
+        let display = retros::resolve_display_config(&config, &registry, &paths);
+        let font = retros::load_font(&display);
+        let cursors = display::CursorTheme::load_named(&paths.ui, &theme.cursor_theme);
+        let screen = match display.resolution {
+            Resolution::Fixed { width, height } => (width, height),
+            Resolution::Native => (self.framebuffer.width(), self.framebuffer.height()),
+        };
+
+        let kernel =
+            Kernel::new(paths, config.clone(), theme, registry, display, font, cursors, screen);
+        match System::new(kernel) {
+            Ok(system) => {
+                self.system = system;
+                self.config = config;
+            }
+            Err(e) => {
+                // The old system is already shut down, so there is nothing to fall back
+                // to; say so plainly rather than leaving a frozen desktop.
+                eprintln!("retros: reboot failed and the system is now empty: {e:#}");
+                return;
+            }
+        }
+
+        start_everything(&mut self.system);
+
+        // The framebuffer may need a different size for the new profile, and the window
+        // has not changed size, so nothing else would recompute it.
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            self.resize(size.width, size.height);
         }
     }
 

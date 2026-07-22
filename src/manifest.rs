@@ -110,6 +110,18 @@ pub struct Permissions {
     /// The only permission that lets a package reach outside this machine at all. It is
     /// listed last because it is the one to think hardest about before granting.
     pub network: bool,
+    /// May restart or shut the system down.
+    ///
+    /// Separate from `package_manager` because they are different kinds of dangerous: one
+    /// installs software, the other discards unsaved work in every running app.
+    pub power: bool,
+    /// May hand a path to the *host* operating system to open.
+    ///
+    /// The only permission that acts outside RetrOS's own world at all. It is narrow by
+    /// construction -- see `api_host_open`, which resolves the path through the sandbox
+    /// first and refuses anything it does not own -- but it is still the one to think
+    /// hardest about, since what happens next is the host's business, not ours.
+    pub host_open: bool,
     /// May invoke `rospm`, the package manager (plans.md §4.3).
     ///
     /// Not in plans.md §4.2, but §4.3 requires the `console` package to be able to run
@@ -148,6 +160,12 @@ impl Permissions {
         }
         if self.network {
             out.push("network");
+        }
+        if self.power {
+            out.push("power");
+        }
+        if self.host_open {
+            out.push("host_open");
         }
         if self.package_manager {
             out.push("package_manager");

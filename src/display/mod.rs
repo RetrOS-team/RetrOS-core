@@ -2,6 +2,7 @@
 
 pub mod compositor;
 pub mod cursor;
+pub mod draw;
 pub mod font;
 pub mod framebuffer;
 pub mod overlay;
@@ -14,11 +15,12 @@ use retros_mixin_api::DisplayConfigC;
 
 pub use compositor::{draw_cursor, ChromeTheme, Compositor};
 pub use cursor::{Cursor, CursorTheme};
+pub use draw::{DrawOp, RecordedOp};
 pub use font::Font;
 pub use framebuffer::FrameBuffer;
 pub use overlay::Overlay;
 pub use palette::Palette;
-pub use window::{VirtualWindow, WindowFlags};
+pub use window::{Rect, VirtualWindow, WindowFlags};
 
 /// How large the internal framebuffer is.
 ///
