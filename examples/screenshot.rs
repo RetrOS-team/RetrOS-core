@@ -39,6 +39,34 @@ fn main() -> anyhow::Result<()> {
         system.tick_all(1.0 / 60.0);
     }
 
+    // `RETROS_SHOT_KEYS=super` presses keys for exactly one frame before the capture, so
+    // states that only exist while something is open -- a menu, a dialog -- can be
+    // photographed at all. Without it they are unreachable from a headless run.
+    if let Ok(keys) = std::env::var("RETROS_SHOT_KEYS") {
+        let names: Vec<&'static str> = keys
+            .split(',')
+            .map(str::trim)
+            .filter_map(|name| retros::input::KEY_NAMES.iter().copied().find(|k| *k == name))
+            .collect();
+        {
+            let mut kernel = system.kernel.borrow_mut();
+            for name in &names {
+                kernel.input.press_key(name, false);
+            }
+        }
+        system.tick_all(1.0 / 60.0);
+        {
+            let mut kernel = system.kernel.borrow_mut();
+            kernel.input.begin_frame();
+            for name in &names {
+                kernel.input.release_key(name);
+            }
+        }
+        // A second tick with the key released: the menu opened on the press edge, and
+        // this is the frame that actually draws it.
+        system.tick_all(1.0 / 60.0);
+    }
+
     let (w, h) = system.kernel.borrow().screen;
     let mut fb = FrameBuffer::new(w, h);
     {
