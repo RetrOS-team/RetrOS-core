@@ -1,0 +1,292 @@
+//! `system.toml` and `theme.toml` (plans.md §8).
+//!
+//! Both live in `user/config/`, are copied there from `configs/default/` on first boot,
+//! and are never overwritten again — a core update must not clobber a user's settings.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::display::compositor::ChromeTheme;
+use crate::display::rgb;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemConfig {
+    /// Package launched automatically at boot (§7 step 5).
+    pub boot_package: String,
+    /// Active display profile package id. Empty means "no profile": the framebuffer
+    /// follows the host window at native resolution, which is the core's own default.
+    pub display_profile: String,
+    /// Mixin package ids to load at boot, in order (§4.5).
+    pub mixins: Vec<String>,
+    /// Initial host window size in real pixels. Ignored once the user resizes.
+    pub window_width: u32,
+    pub window_height: u32,
+    /// Multiplier applied to a *profile's* fixed resolution when sizing the initial host
+    /// window, so a 384x216 profile can open at a usable size.
+    pub window_scale: u32,
+    pub target_fps: u32,
+    pub language: String,
+    /// Free-form action -> key-name map, read by the shell rather than the core.
+    pub keybinds: BTreeMap<String, String>,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            boot_package: "desktop-interface".to_owned(),
+            display_profile: String::new(),
+            mixins: Vec::new(),
+            window_width: 1152,
+            window_height: 648,
+            window_scale: 3,
+            target_fps: 60,
+            language: "en".to_owned(),
+            keybinds: BTreeMap::new(),
+        }
+    }
+}
+
+impl SystemConfig {
+    /// Load, falling back to defaults with a warning rather than refusing to boot. A
+    /// broken config file should never leave the user with no way back in.
+    pub fn load_or_default(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!(
+                        "retros: {} is invalid ({e}); falling back to defaults",
+                        path.display()
+                    );
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn profile_id(&self) -> Option<&str> {
+        let id = self.display_profile.trim();
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+/// Parse a color written as `#RGB`, `#RRGGBB` or `#AARRGGBB`, falling back on nonsense.
+pub fn parse_color(text: &str, fallback: u32) -> u32 {
+    let s = text.trim().trim_start_matches('#');
+    let parsed = match s.len() {
+        3 => u32::from_str_radix(s, 16).ok().map(|v| {
+            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+            0xFF00_0000 | (r * 17) << 16 | (g * 17) << 8 | (b * 17)
+        }),
+        6 => u32::from_str_radix(s, 16).ok().map(|v| 0xFF00_0000 | v),
+        8 => u32::from_str_radix(s, 16).ok(),
+        _ => None,
+    };
+    parsed.unwrap_or(fallback)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub name: String,
+    /// Window chrome, consumed by the compositor.
+    pub title_bar_height: u32,
+    pub border_width: u32,
+    pub title_active: String,
+    pub title_inactive: String,
+    pub title_text_active: String,
+    pub title_text_inactive: String,
+    pub border: String,
+    pub close_button: String,
+    pub close_button_glyph: String,
+    pub desktop_background: String,
+    pub shadow: String,
+    /// Shell-facing colors. The core does not use these; it republishes the whole theme
+    /// into shared memory under `theme.*` so `desktop-interface` can pick them up.
+    pub accent: String,
+    pub panel: String,
+    pub panel_text: String,
+    pub text: String,
+    pub text_muted: String,
+    pub cursor_fill: String,
+    pub cursor_outline: String,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            name: "default".to_owned(),
+            title_bar_height: 12,
+            border_width: 1,
+            title_active: "#305090".to_owned(),
+            title_inactive: "#505058".to_owned(),
+            title_text_active: "#ffffff".to_owned(),
+            title_text_inactive: "#b0b0b8".to_owned(),
+            border: "#181820".to_owned(),
+            close_button: "#c04040".to_owned(),
+            close_button_glyph: "#ffffff".to_owned(),
+            desktop_background: "#182030".to_owned(),
+            shadow: "#50000000".to_owned(),
+            accent: "#4a90d9".to_owned(),
+            panel: "#202832".to_owned(),
+            panel_text: "#e0e0e8".to_owned(),
+            text: "#e0e0e8".to_owned(),
+            text_muted: "#8890a0".to_owned(),
+            cursor_fill: "#ffffff".to_owned(),
+            cursor_outline: "#000000".to_owned(),
+        }
+    }
+}
+
+impl ThemeConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("retros: {} is invalid ({e}); using the default theme", path.display());
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn chrome(&self) -> ChromeTheme {
+        let d = ChromeTheme::default();
+        ChromeTheme {
+            title_bar_height: self.title_bar_height.clamp(6, 64),
+            border_width: self.border_width.min(8),
+            title_active: parse_color(&self.title_active, d.title_active),
+            title_inactive: parse_color(&self.title_inactive, d.title_inactive),
+            title_text_active: parse_color(&self.title_text_active, d.title_text_active),
+            title_text_inactive: parse_color(&self.title_text_inactive, d.title_text_inactive),
+            border: parse_color(&self.border, d.border),
+            close_button: parse_color(&self.close_button, d.close_button),
+            close_button_glyph: parse_color(&self.close_button_glyph, d.close_button_glyph),
+            desktop_background: parse_color(&self.desktop_background, d.desktop_background),
+            shadow: parse_color(&self.shadow, d.shadow),
+        }
+    }
+
+    pub fn cursor_colors(&self) -> (u32, u32) {
+        (
+            parse_color(&self.cursor_fill, rgb(0xFF, 0xFF, 0xFF)),
+            parse_color(&self.cursor_outline, rgb(0x00, 0x00, 0x00)),
+        )
+    }
+
+    /// Flattened `key -> value` pairs published into shared memory as `theme.<key>`.
+    pub fn as_shared_entries(&self) -> Vec<(String, String)> {
+        vec![
+            ("name".into(), self.name.clone()),
+            ("accent".into(), self.accent.clone()),
+            ("panel".into(), self.panel.clone()),
+            ("panel_text".into(), self.panel_text.clone()),
+            ("text".into(), self.text.clone()),
+            ("text_muted".into(), self.text_muted.clone()),
+            ("desktop_background".into(), self.desktop_background.clone()),
+            ("title_active".into(), self.title_active.clone()),
+            ("title_bar_height".into(), self.title_bar_height.to_string()),
+        ]
+    }
+}
+
+/// Write a config struct out as TOML, used by `boot.rs` when scaffolding is missing.
+pub fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let text = toml::to_string_pretty(value).context("serializing config")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_parse_in_every_supported_form() {
+        assert_eq!(parse_color("#ff0000", 0), 0xFFFF_0000);
+        assert_eq!(parse_color("ff0000", 0), 0xFFFF_0000);
+        assert_eq!(parse_color("#f00", 0), 0xFFFF_0000);
+        assert_eq!(parse_color("#80ff0000", 0), 0x80FF_0000);
+        assert_eq!(parse_color("  #00ff00  ", 0), 0xFF00_FF00);
+    }
+
+    #[test]
+    fn malformed_colors_fall_back_instead_of_panicking() {
+        assert_eq!(parse_color("not-a-color", 0xDEAD_BEEF), 0xDEAD_BEEF);
+        assert_eq!(parse_color("#12345", 0xDEAD_BEEF), 0xDEAD_BEEF);
+        assert_eq!(parse_color("", 0xDEAD_BEEF), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn a_partial_system_config_keeps_defaults_for_everything_else() {
+        let cfg: SystemConfig = toml::from_str(r#"boot_package = "console""#).unwrap();
+        assert_eq!(cfg.boot_package, "console");
+        assert_eq!(cfg.target_fps, 60);
+        assert_eq!(cfg.display_profile, "");
+        assert!(cfg.profile_id().is_none());
+    }
+
+    #[test]
+    fn an_empty_profile_id_means_native_resolution() {
+        let mut cfg = SystemConfig::default();
+        assert!(cfg.profile_id().is_none());
+        cfg.display_profile = "   ".into();
+        assert!(cfg.profile_id().is_none());
+        cfg.display_profile = "profile-retro-crt".into();
+        assert_eq!(cfg.profile_id(), Some("profile-retro-crt"));
+    }
+
+    #[test]
+    fn a_broken_config_file_falls_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("retros-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("system.toml");
+        std::fs::write(&path, "this is not valid toml {{{").unwrap();
+        let cfg = SystemConfig::load_or_default(&path);
+        assert_eq!(cfg.boot_package, SystemConfig::default().boot_package);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn theme_colors_reach_the_chrome() {
+        let mut theme = ThemeConfig::default();
+        theme.title_active = "#123456".into();
+        theme.title_bar_height = 20;
+        let chrome = theme.chrome();
+        assert_eq!(chrome.title_active, 0xFF12_3456);
+        assert_eq!(chrome.title_bar_height, 20);
+    }
+
+    #[test]
+    fn absurd_chrome_metrics_are_clamped() {
+        let mut theme = ThemeConfig::default();
+        theme.title_bar_height = 9999;
+        theme.border_width = 9999;
+        let chrome = theme.chrome();
+        assert_eq!(chrome.title_bar_height, 64);
+        assert_eq!(chrome.border_width, 8);
+    }
+
+    #[test]
+    fn default_configs_round_trip_through_toml() {
+        let sys = SystemConfig::default();
+        let text = toml::to_string_pretty(&sys).unwrap();
+        let back: SystemConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.boot_package, sys.boot_package);
+
+        let theme = ThemeConfig::default();
+        let text = toml::to_string_pretty(&theme).unwrap();
+        let back: ThemeConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.accent, theme.accent);
+    }
+}

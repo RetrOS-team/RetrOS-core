@@ -1,6 +1,48 @@
 [package]
-name = "core"
-version = "0.1.0"
-edition = "2024"
+name = "retros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The RetrOS core engine: window, compositor, sandbox and app hosts."
+
+[lib]
+name = "retros"
+path = "src/lib.rs"
+
+[[bin]]
+name = "retros"
+path = "src/main.rs"
+# The binary is the only part that opens a window; `rospm` depends on this crate purely
+# for manifest and registry parsing and should not drag winit in.
+required-features = ["window"]
+
+[features]
+default = ["window", "lua", "wasm", "python", "mixins"]
+window = ["dep:winit", "dep:softbuffer"]
+lua = ["dep:mlua"]
+wasm = ["dep:wasmtime"]
+python = ["dep:rustpython-vm"]
+mixins = ["dep:libloading"]
 
 [dependencies]
+retros-mixin-api = { path = "../sdk/mixin" }
+
+anyhow.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+winit = { version = "0.30", optional = true }
+softbuffer = { version = "0.4", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rand = "0.10"
+
+mlua = { version = "0.12", features = ["lua54", "vendored"], optional = true }
+wasmtime = { version = "47", optional = true }
+rustpython-vm = { version = "0.5", optional = true }
+libloading = { version = "0.9", optional = true }
+
+# Pin, not a real dependency: libc >= 0.2.187 changed POSIX_SPAWN_SETSID from c_int to
+# c_short, which stops rustpython-vm 0.5.0 compiling against nix 0.30.1. 0.2.186 is the
+# last version with the old type. Revisit when rustpython publishes a fix.
+libc = "=0.2.186"

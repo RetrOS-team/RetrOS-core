@@ -1,0 +1,871 @@
+//! The RetrOS API (plans.md §5) — implemented exactly once.
+//!
+//! Every function in §5's table is an inherent method on [`Kernel`] taking the calling
+//! [`AppId`]. The Rust/Python/Lua binding modules do nothing but marshal arguments into
+//! these calls, which is the mechanical guarantee behind §5's design rule: a capability
+//! cannot exist in one language's SDK and not the others, because there is only one
+//! implementation and the bindings are the only other place it appears.
+//!
+//! Permission checks live here too, not in the bindings, for the same reason.
+
+#[cfg(feature = "lua")]
+pub mod lua_bindings;
+#[cfg(feature = "python")]
+pub mod python_bindings;
+#[cfg(feature = "wasm")]
+pub mod rust_bindings;
+
+use thiserror::Error;
+
+use crate::display::window::WindowId;
+use crate::display::{draw_cursor, FrameBuffer};
+use crate::fs::{Entry, FsError};
+use crate::input::Button;
+use crate::kernel::Kernel;
+use crate::runtime::{AppId, SpriteId};
+
+#[derive(Debug, Error)]
+pub enum ApiError {
+    #[error("permission denied: this package needs `{0}` in its [permissions] table")]
+    PermissionDenied(&'static str),
+    #[error("this app has no window")]
+    NoWindow,
+    #[error("no such window: {0}")]
+    NoSuchWindow(WindowId),
+    #[error("no such package: {0}")]
+    NoSuchPackage(String),
+    #[error("no such sprite: {0}")]
+    NoSuchSprite(SpriteId),
+    #[error("invalid argument: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Description of a package, returned by `list_packages`.
+#[derive(Debug, Clone)]
+pub struct PackageInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub core: bool,
+    pub running: bool,
+}
+
+/// A window as seen through the window-management API.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub focused: bool,
+    pub visible: bool,
+}
+
+impl Kernel {
+    // ---------------------------------------------------------------- input --
+
+    fn input_allowed(&self, app: AppId) -> bool {
+        self.can_read_input(app)
+    }
+
+    pub fn api_key_down(&self, app: AppId, key: &str) -> bool {
+        self.input_allowed(app) && self.input.key_down(key)
+    }
+
+    pub fn api_key_pressed(&self, app: AppId, key: &str) -> bool {
+        self.input_allowed(app) && self.input.key_pressed(key)
+    }
+
+    pub fn api_key_released(&self, app: AppId, key: &str) -> bool {
+        self.input_allowed(app) && self.input.key_released(key)
+    }
+
+    pub fn api_text_input(&self, app: AppId) -> String {
+        if self.input_allowed(app) { self.input.text_input().to_owned() } else { String::new() }
+    }
+
+    /// Mouse position in the app's own window coordinates.
+    ///
+    /// Apps never learn where their window sits on screen, so the pointer is translated
+    /// into local space — the same coordinate system the drawing calls use. An app with
+    /// no window, or one that may not read input, sees `(-1, -1)`.
+    pub fn api_mouse_pos(&self, app: AppId) -> (i32, i32) {
+        if !self.input_allowed(app) {
+            return (-1, -1);
+        }
+        let (mx, my) = self.input.mouse_pos();
+        match self.window_of(app).and_then(|w| self.compositor.get(w)) {
+            Some(window) => window.to_local(mx, my),
+            // A windowless app with global_input (the shell) gets screen coordinates.
+            None => (mx, my),
+        }
+    }
+
+    pub fn api_mouse_button_down(&self, app: AppId, button: &str) -> bool {
+        self.input_allowed(app)
+            && Button::parse(button).is_some_and(|b| self.input.mouse_button_down(b))
+    }
+
+    pub fn api_mouse_button_pressed(&self, app: AppId, button: &str) -> bool {
+        self.input_allowed(app)
+            && Button::parse(button).is_some_and(|b| self.input.mouse_button_pressed(b))
+    }
+
+    pub fn api_mouse_button_released(&self, app: AppId, button: &str) -> bool {
+        self.input_allowed(app)
+            && Button::parse(button).is_some_and(|b| self.input.mouse_button_released(b))
+    }
+
+    pub fn api_mouse_wheel(&self, app: AppId) -> f64 {
+        if self.input_allowed(app) { self.input.wheel() as f64 } else { 0.0 }
+    }
+
+    // ----------------------------------------------------------------- time --
+
+    pub fn api_now_unix(&self) -> u64 {
+        self.clock.now_unix()
+    }
+
+    pub fn api_now_iso8601(&self) -> String {
+        self.clock.now_iso8601()
+    }
+
+    pub fn api_uptime_ms(&self) -> u64 {
+        self.clock.uptime_ms()
+    }
+
+    pub fn api_frame_count(&self) -> u64 {
+        self.clock.frame()
+    }
+
+    pub fn api_delta_time(&self) -> f64 {
+        self.clock.delta()
+    }
+
+    /// Skip the next `frames` ticks (plans.md §3.3).
+    ///
+    /// This is the *only* form of sleeping RetrOS offers, in every language. A real
+    /// blocking sleep inside an embedded interpreter would stall the single frame loop
+    /// and freeze the whole desktop, not just the sleeping app.
+    pub fn api_sleep_frames(&mut self, app: AppId, frames: u64) {
+        let wake = self.clock.frame().saturating_add(frames.min(60 * 60 * 24));
+        if let Some(info) = self.app_mut(app) {
+            info.wake_at_frame = wake;
+        }
+    }
+
+    // --------------------------------------------------------------- random --
+
+    pub fn api_rand_seed(&mut self, app: AppId, seed: u64) {
+        if let Some(info) = self.app_mut(app) {
+            info.rng.reseed(seed);
+        }
+    }
+
+    pub fn api_rand_int(&mut self, app: AppId, min: i64, max: i64) -> i64 {
+        self.app_mut(app).map_or(0, |info| info.rng.int(min, max))
+    }
+
+    pub fn api_rand_float(&mut self, app: AppId) -> f64 {
+        self.app_mut(app).map_or(0.0, |info| info.rng.float())
+    }
+
+    // -------------------------------------------------------------- display --
+
+    /// Run `f` against this app's window buffer.
+    fn with_buffer<T>(&mut self, app: AppId, f: impl FnOnce(&mut FrameBuffer) -> T) -> ApiResult<T> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        Ok(f(&mut window.buffer))
+    }
+
+    pub fn api_clear(&mut self, app: AppId, color: u32) -> ApiResult<()> {
+        self.with_buffer(app, |b| b.clear(color))
+    }
+
+    pub fn api_draw_pixel(&mut self, app: AppId, x: i32, y: i32, color: u32) -> ApiResult<()> {
+        self.with_buffer(app, |b| b.draw_pixel(x, y, color))
+    }
+
+    pub fn api_draw_rect(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        filled: bool,
+    ) -> ApiResult<()> {
+        self.with_buffer(app, |b| b.draw_rect(x, y, w, h, color, filled))
+    }
+
+    pub fn api_draw_line(
+        &mut self,
+        app: AppId,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+    ) -> ApiResult<()> {
+        self.with_buffer(app, |b| b.draw_line(x0, y0, x1, y1, color))
+    }
+
+    pub fn api_draw_text(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: u32,
+    ) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        // Split the borrow: the font lives on the kernel, the buffer on the window.
+        let font = self.font.clone();
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        window.buffer.draw_text(x, y, text, color, &font);
+        Ok(())
+    }
+
+    /// Size of a string in pixels, so apps can centre and wrap text themselves.
+    pub fn api_text_size(&self, text: &str) -> (u32, u32) {
+        self.font.measure(text)
+    }
+
+    /// Load a PNG from the package's own directory and return a handle.
+    pub fn api_load_sprite(&mut self, app: AppId, path: &str) -> ApiResult<SpriteId> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        let full = info.asset_path(path).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let bytes = std::fs::read(&full)
+            .map_err(|e| ApiError::Other(format!("reading {}: {e}", full.display())))?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| ApiError::Other(format!("decoding {}: {e}", full.display())))?
+            .to_rgba8();
+
+        let (w, h) = img.dimensions();
+        let mut sprite = FrameBuffer::new(w, h);
+        for (x, y, px) in img.enumerate_pixels() {
+            let [r, g, b, a] = px.0;
+            sprite.set_pixel(
+                x as i32,
+                y as i32,
+                ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
+            );
+        }
+
+        let info = self.app_mut(app).ok_or(ApiError::NoWindow)?;
+        info.sprites.push(sprite);
+        Ok((info.sprites.len() - 1) as SpriteId)
+    }
+
+    pub fn api_sprite_size(&self, app: AppId, sprite: SpriteId) -> ApiResult<(u32, u32)> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        let s = info
+            .sprites
+            .get(sprite as usize)
+            .ok_or(ApiError::NoSuchSprite(sprite))?;
+        Ok((s.width(), s.height()))
+    }
+
+    pub fn api_draw_sprite(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        sprite: SpriteId,
+    ) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        let sprite = info
+            .sprites
+            .get(sprite as usize)
+            .ok_or(ApiError::NoSuchSprite(sprite))?
+            .clone();
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        window.buffer.blit(&sprite, x, y);
+        Ok(())
+    }
+
+    /// The whole screen's size in logical pixels.
+    pub fn api_screen_size(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    /// This app's own window id, or `0` if it has none.
+    ///
+    /// Needed by any package that also uses the window-management API: without it the
+    /// shell cannot tell its own surface apart from the windows it is managing.
+    pub fn api_window_id(&self, app: AppId) -> WindowId {
+        self.window_of(app).unwrap_or(0)
+    }
+
+    /// This app's own drawable area.
+    pub fn api_window_size(&self, app: AppId) -> ApiResult<(u32, u32)> {
+        let window = self
+            .window_of(app)
+            .and_then(|w| self.compositor.get(w))
+            .ok_or(ApiError::NoWindow)?;
+        Ok((window.width(), window.height()))
+    }
+
+    // --------------------------------------------------------------- window --
+
+    pub fn api_set_title(&mut self, app: AppId, title: &str) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        window.title = title.chars().take(128).collect();
+        Ok(())
+    }
+
+    pub fn api_resize(&mut self, app: AppId, w: u32, h: u32) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        window.resize(w, h);
+        Ok(())
+    }
+
+    pub fn api_request_focus(&mut self, app: AppId) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        self.compositor.raise(window_id);
+        self.compositor.set_focus(window_id);
+        Ok(())
+    }
+
+    pub fn api_close(&mut self, app: AppId) {
+        self.request_close(app);
+    }
+
+    // ------------------------------------------------------------------- fs --
+
+    pub fn api_fs_read(&self, app: AppId, path: &str) -> ApiResult<Vec<u8>> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.read(path)?)
+    }
+
+    pub fn api_fs_write(&self, app: AppId, path: &str, bytes: &[u8]) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.write(path, bytes)?)
+    }
+
+    pub fn api_fs_list(&self, app: AppId, dir: &str) -> ApiResult<Vec<Entry>> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.list(dir)?)
+    }
+
+    pub fn api_fs_delete(&self, app: AppId, path: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.delete(path)?)
+    }
+
+    pub fn api_fs_exists(&self, app: AppId, path: &str) -> bool {
+        self.app(app).is_some_and(|info| info.sandbox.exists(path))
+    }
+
+    // --------------------------------------------------------------- memory --
+
+    fn package_id_of(&self, app: AppId) -> ApiResult<String> {
+        Ok(self.app(app).ok_or(ApiError::NoWindow)?.package_id.clone())
+    }
+
+    pub fn api_mem_get(&self, app: AppId, key: &str) -> Option<String> {
+        let info = self.app(app)?;
+        self.memory.get(&info.package_id, key).map(str::to_owned)
+    }
+
+    pub fn api_mem_set(&mut self, app: AppId, key: &str, value: &str) -> ApiResult<()> {
+        let package = self.package_id_of(app)?;
+        if self.memory.set(&package, key, value) {
+            Ok(())
+        } else {
+            Err(ApiError::Invalid("value is too large for the memory store".into()))
+        }
+    }
+
+    pub fn api_mem_keys(&self, app: AppId) -> Vec<String> {
+        self.app(app).map(|i| self.memory.keys(&i.package_id)).unwrap_or_default()
+    }
+
+    /// Shared memory is readable by everyone (plans.md §3.6).
+    pub fn api_mem_get_shared(&self, key: &str) -> Option<String> {
+        self.memory.get_shared(key).map(str::to_owned)
+    }
+
+    pub fn api_mem_set_shared(&mut self, app: AppId, key: &str, value: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if !info.manifest.permissions.shared_mem_write {
+            return Err(ApiError::PermissionDenied("shared_mem_write"));
+        }
+        if self.memory.set_shared(key, value) {
+            Ok(())
+        } else {
+            Err(ApiError::Invalid("value is too large for the memory store".into()))
+        }
+    }
+
+    pub fn api_mem_shared_keys(&self) -> Vec<String> {
+        self.memory.shared_keys()
+    }
+
+    // --------------------------------------------------------------- system --
+
+    pub fn api_list_packages(&self) -> Vec<PackageInfo> {
+        self.registry
+            .iter()
+            .map(|p| PackageInfo {
+                id: p.id().to_owned(),
+                name: p.manifest.display_name().to_owned(),
+                version: p.manifest.package.version.clone(),
+                kind: p.kind().as_str().to_owned(),
+                core: p.is_core(),
+                running: self.app_by_package(p.id()).is_some(),
+            })
+            .collect()
+    }
+
+    /// Ask the engine to start another package (plans.md §5, §4.3).
+    ///
+    /// Queued rather than immediate: loading an interpreter while the caller's own
+    /// interpreter is mid-tick is exactly the kind of re-entrancy that turns into a
+    /// borrow panic. The frame loop drains the queue between ticks.
+    pub fn api_launch_package(&mut self, app: AppId, package_id: &str, args: &str) -> ApiResult<()> {
+        let package = self
+            .registry
+            .get(package_id)
+            .ok_or_else(|| ApiError::NoSuchPackage(package_id.to_owned()))?;
+        if !package.kind().is_app() {
+            return Err(ApiError::Invalid(format!(
+                "{package_id} is a {} package and cannot be launched",
+                package.kind()
+            )));
+        }
+        self.request_launch(package_id.to_owned(), args.to_owned(), app);
+        Ok(())
+    }
+
+    /// The launch arguments this app was started with.
+    pub fn api_args(&self, app: AppId) -> String {
+        self.app(app).map(|i| i.args.clone()).unwrap_or_default()
+    }
+
+    pub fn api_package_id(&self, app: AppId) -> String {
+        self.app(app).map(|i| i.package_id.clone()).unwrap_or_default()
+    }
+
+    /// Run `rospm` and return its combined output.
+    ///
+    /// plans.md §4.3 wants the in-RetrOS `console` package to be able to drive the
+    /// package manager, and a sandboxed app cannot spawn processes. This is the narrow,
+    /// permission-gated hole that allows exactly that and nothing else:
+    ///
+    ///   * the executable is always the `rospm` binary sitting next to `retros`, never
+    ///     something the caller names;
+    ///   * arguments are passed as a real argv with no shell involved, so there is no
+    ///     quoting or injection surface;
+    ///   * it requires `permissions.package_manager`, which only `console` declares.
+    ///
+    /// It is still a genuine privilege escalation — `rospm` installs software — so it is
+    /// listed alongside the other sensitive permissions in `rospm`'s install prompt.
+    pub fn api_rospm(&self, app: AppId, args: &[String]) -> ApiResult<String> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if !info.manifest.permissions.package_manager {
+            return Err(ApiError::PermissionDenied("package_manager"));
+        }
+
+        let binary = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(rospm_binary_name())))
+            .filter(|p| p.exists())
+            .ok_or_else(|| {
+                ApiError::Other("the rospm binary was not found next to retros".into())
+            })?;
+
+        let output = std::process::Command::new(binary)
+            .args(args)
+            .arg("--root")
+            .arg(&self.paths.root)
+            // rospm prompts for confirmation on installs; from inside RetrOS there is no
+            // terminal to answer on, so it must never wait for one.
+            .arg("--non-interactive")
+            .output()
+            .map_err(|e| ApiError::Other(format!("running rospm: {e}")))?;
+
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        if !errors.trim().is_empty() {
+            text.push_str(&errors);
+        }
+        Ok(text)
+    }
+
+    /// Shut the whole system down.
+    pub fn api_exit(&mut self) {
+        self.quit = true;
+    }
+
+    /// Write a line to the host's stderr, tagged with the package id.
+    pub fn api_log(&self, app: AppId, message: &str) {
+        let id = self.app(app).map(|i| i.package_id.as_str()).unwrap_or("?");
+        eprintln!("[{id}] {message}");
+    }
+
+    // ---------------------------------------------------- window management --
+    //
+    // Not in plans.md §5. §3.1 requires drag/resize/focus *policy* to live in the
+    // `desktop-interface` package rather than the core, and none of that is expressible
+    // without a way to see and move other apps' windows. Gated on `window_manager`.
+
+    fn require_wm(&self, app: AppId) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if info.manifest.permissions.window_manager {
+            Ok(())
+        } else {
+            Err(ApiError::PermissionDenied("window_manager"))
+        }
+    }
+
+    pub fn api_win_list(&self, app: AppId) -> ApiResult<Vec<WindowInfo>> {
+        self.require_wm(app)?;
+        let focused = self.compositor.focused();
+        Ok(self
+            .compositor
+            .windows()
+            .iter()
+            .map(|w| WindowInfo {
+                id: w.id,
+                x: w.x,
+                y: w.y,
+                w: w.width(),
+                h: w.height(),
+                focused: focused == Some(w.id),
+                visible: w.flags.visible,
+            })
+            .collect())
+    }
+
+    pub fn api_win_title(&self, app: AppId, window: WindowId) -> ApiResult<String> {
+        self.require_wm(app)?;
+        Ok(self
+            .compositor
+            .get(window)
+            .ok_or(ApiError::NoSuchWindow(window))?
+            .title
+            .clone())
+    }
+
+    /// The package id owning a window, so the shell can label its taskbar.
+    pub fn api_win_package(&self, app: AppId, window: WindowId) -> ApiResult<String> {
+        self.require_wm(app)?;
+        let owner = self
+            .compositor
+            .get(window)
+            .ok_or(ApiError::NoSuchWindow(window))?
+            .owner;
+        Ok(self.app(owner).map(|i| i.package_id.clone()).unwrap_or_default())
+    }
+
+    pub fn api_win_move(&mut self, app: AppId, window: WindowId, x: i32, y: i32) -> ApiResult<()> {
+        self.require_wm(app)?;
+        let w = self.compositor.get_mut(window).ok_or(ApiError::NoSuchWindow(window))?;
+        w.x = x;
+        w.y = y;
+        Ok(())
+    }
+
+    pub fn api_win_resize(&mut self, app: AppId, window: WindowId, w: u32, h: u32) -> ApiResult<()> {
+        self.require_wm(app)?;
+        let win = self.compositor.get_mut(window).ok_or(ApiError::NoSuchWindow(window))?;
+        if !win.flags.resizable {
+            return Err(ApiError::Invalid("window is not resizable".into()));
+        }
+        win.resize(w, h);
+        Ok(())
+    }
+
+    pub fn api_win_raise(&mut self, app: AppId, window: WindowId) -> ApiResult<()> {
+        self.require_wm(app)?;
+        self.compositor.raise(window).then_some(()).ok_or(ApiError::NoSuchWindow(window))
+    }
+
+    pub fn api_win_lower(&mut self, app: AppId, window: WindowId) -> ApiResult<()> {
+        self.require_wm(app)?;
+        self.compositor.lower(window).then_some(()).ok_or(ApiError::NoSuchWindow(window))
+    }
+
+    pub fn api_win_focus(&mut self, app: AppId, window: WindowId) -> ApiResult<()> {
+        self.require_wm(app)?;
+        self.compositor.set_focus(window).then_some(()).ok_or(ApiError::NoSuchWindow(window))
+    }
+
+    pub fn api_win_set_visible(
+        &mut self,
+        app: AppId,
+        window: WindowId,
+        visible: bool,
+    ) -> ApiResult<()> {
+        self.require_wm(app)?;
+        let w = self.compositor.get_mut(window).ok_or(ApiError::NoSuchWindow(window))?;
+        w.flags.visible = visible;
+        Ok(())
+    }
+
+    /// Close someone else's window, which closes the app that owns it.
+    pub fn api_win_close(&mut self, app: AppId, window: WindowId) -> ApiResult<()> {
+        self.require_wm(app)?;
+        let owner = self
+            .compositor
+            .get(window)
+            .ok_or(ApiError::NoSuchWindow(window))?
+            .owner;
+        self.request_close(owner);
+        Ok(())
+    }
+
+    /// The focused window, or `0` when nothing is focused.
+    pub fn api_win_focused(&self, app: AppId) -> ApiResult<WindowId> {
+        self.require_wm(app)?;
+        Ok(self.compositor.focused().unwrap_or(0))
+    }
+
+    /// Hit-test the whole screen, so the shell can decide what a click landed on.
+    ///
+    /// The caller's own windows are skipped: a shell asking "what is under the cursor"
+    /// wants the window it should act on, not its own full-screen taskbar surface.
+    pub fn api_win_at(&self, app: AppId, x: i32, y: i32) -> ApiResult<WindowId> {
+        self.require_wm(app)?;
+        Ok(self.compositor.window_at_excluding(x, y, Some(app)).unwrap_or(0))
+    }
+
+    /// The chrome metrics the compositor is using, so the shell's drag policy can line up
+    /// with where the title bar is actually drawn.
+    pub fn api_chrome_metrics(&self) -> (u32, u32) {
+        (self.compositor.theme.title_bar_height, self.compositor.theme.border_width)
+    }
+}
+
+const fn rospm_binary_name() -> &'static str {
+    if cfg!(windows) { "rospm.exe" } else { "rospm" }
+}
+
+/// Draw the cursor on top of the composited frame.
+pub fn draw_system_cursor(kernel: &Kernel, fb: &mut FrameBuffer) {
+    let (x, y) = kernel.input.mouse_pos();
+    let (fill, outline) = kernel.theme.cursor_colors();
+    draw_cursor(fb, x, y, fill, outline);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot::Paths;
+    use crate::config::{SystemConfig, ThemeConfig};
+    use crate::display::{DisplayConfig, Font, WindowFlags};
+    use crate::manifest::Manifest;
+    use crate::registry::Registry;
+    use std::path::PathBuf;
+
+    struct Fixture {
+        kernel: Kernel,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let root = std::env::temp_dir().join(format!("retros-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::from_root(root.clone());
+        std::fs::create_dir_all(&paths.user_data).unwrap();
+        let kernel = Kernel::new(
+            paths,
+            SystemConfig::default(),
+            ThemeConfig::default(),
+            Registry::new(),
+            DisplayConfig::default(),
+            Font::builtin(),
+            (320, 200),
+        );
+        Fixture { kernel, root }
+    }
+
+    fn spawn(k: &mut Kernel, id: &str, perms: &str) -> AppId {
+        let manifest = Manifest::parse(&format!(
+            "[package]\nid = \"{id}\"\nkind = \"lua\"\nentry = \"m.lua\"\n{perms}"
+        ))
+        .unwrap();
+        let app = k.register_app(id.into(), manifest, PathBuf::from("/pkg"), String::new());
+        let win = k.compositor.create_window(app, id, 100, 80, WindowFlags::default(), (320, 200));
+        k.app_mut(app).unwrap().window = Some(win);
+        app
+    }
+
+    #[test]
+    fn drawing_lands_in_the_apps_own_buffer() {
+        let mut f = fixture("draw");
+        let app = spawn(&mut f.kernel, "demo", "");
+        f.kernel.api_clear(app, 0xFF00_0000).unwrap();
+        f.kernel.api_draw_rect(app, 2, 3, 4, 5, 0xFFFF_0000, true).unwrap();
+
+        let win = f.kernel.window_of(app).unwrap();
+        let buf = &f.kernel.compositor.get(win).unwrap().buffer;
+        assert_eq!(buf.get_pixel(2, 3), 0xFFFF_0000);
+        assert_eq!(buf.get_pixel(1, 3), 0xFF00_0000);
+    }
+
+    #[test]
+    fn an_app_without_a_window_gets_an_error_not_a_panic() {
+        let mut f = fixture("nowindow");
+        let manifest = Manifest::parse(
+            "[package]\nid = \"headless\"\nkind = \"lua\"\nentry = \"m.lua\"",
+        )
+        .unwrap();
+        let app =
+            f.kernel.register_app("headless".into(), manifest, PathBuf::from("/p"), String::new());
+        assert!(matches!(f.kernel.api_clear(app, 0), Err(ApiError::NoWindow)));
+        assert!(matches!(f.kernel.api_window_size(app), Err(ApiError::NoWindow)));
+    }
+
+    #[test]
+    fn shared_memory_writes_need_the_permission_but_reads_do_not() {
+        let mut f = fixture("sharedmem");
+        let writer = spawn(&mut f.kernel, "writer", "[permissions]\nshared_mem_write = true");
+        let reader = spawn(&mut f.kernel, "reader", "");
+
+        f.kernel.api_mem_set_shared(writer, "theme", "crt").unwrap();
+        assert_eq!(f.kernel.api_mem_get_shared("theme").as_deref(), Some("crt"));
+
+        let denied = f.kernel.api_mem_set_shared(reader, "theme", "hacked");
+        assert!(matches!(denied, Err(ApiError::PermissionDenied("shared_mem_write"))));
+        assert_eq!(f.kernel.api_mem_get_shared("theme").as_deref(), Some("crt"));
+    }
+
+    #[test]
+    fn private_memory_does_not_leak_between_apps() {
+        let mut f = fixture("privmem");
+        let a = spawn(&mut f.kernel, "app-a", "");
+        let b = spawn(&mut f.kernel, "app-b", "");
+        f.kernel.api_mem_set(a, "secret", "42").unwrap();
+        assert_eq!(f.kernel.api_mem_get(a, "secret").as_deref(), Some("42"));
+        assert_eq!(f.kernel.api_mem_get(b, "secret"), None);
+    }
+
+    #[test]
+    fn window_management_requires_the_window_manager_permission() {
+        let mut f = fixture("wm");
+        let shell = spawn(&mut f.kernel, "shell", "[permissions]\nwindow_manager = true");
+        let plain = spawn(&mut f.kernel, "plain", "");
+        let target = f.kernel.window_of(plain).unwrap();
+
+        assert!(f.kernel.api_win_list(shell).is_ok());
+        assert!(f.kernel.api_win_move(shell, target, 10, 20).is_ok());
+        let moved = f.kernel.compositor.get(target).unwrap();
+        assert_eq!((moved.x, moved.y), (10, 20));
+
+        assert!(matches!(
+            f.kernel.api_win_list(plain),
+            Err(ApiError::PermissionDenied("window_manager"))
+        ));
+        assert!(matches!(
+            f.kernel.api_win_move(plain, target, 0, 0),
+            Err(ApiError::PermissionDenied("window_manager"))
+        ));
+    }
+
+    #[test]
+    fn input_reads_return_neutral_values_when_unfocused() {
+        let mut f = fixture("input");
+        let a = spawn(&mut f.kernel, "app-a", "");
+        let b = spawn(&mut f.kernel, "app-b", "");
+        let wb = f.kernel.window_of(b).unwrap();
+        f.kernel.compositor.set_focus(wb);
+
+        assert!(!f.kernel.api_key_down(a, "a"));
+        assert_eq!(f.kernel.api_mouse_pos(a), (-1, -1));
+        assert_eq!(f.kernel.api_text_input(a), "");
+    }
+
+    #[test]
+    fn the_mouse_is_reported_in_window_local_coordinates() {
+        let mut f = fixture("mouse");
+        let app = spawn(&mut f.kernel, "demo", "");
+        let win = f.kernel.window_of(app).unwrap();
+        {
+            let w = f.kernel.compositor.get_mut(win).unwrap();
+            w.x = 30;
+            w.y = 20;
+        }
+        f.kernel.compositor.set_focus(win);
+        f.kernel.input.on_mouse_move(45, 26);
+        assert_eq!(f.kernel.api_mouse_pos(app), (15, 6));
+    }
+
+    #[test]
+    fn launching_an_unknown_package_is_an_error_and_queues_nothing() {
+        let mut f = fixture("launch");
+        let app = spawn(&mut f.kernel, "demo", "");
+        assert!(matches!(
+            f.kernel.api_launch_package(app, "nope", ""),
+            Err(ApiError::NoSuchPackage(_))
+        ));
+        assert!(f.kernel.take_pending_launches().is_empty());
+    }
+
+    #[test]
+    fn sleep_frames_sets_a_wake_frame_and_is_capped() {
+        let mut f = fixture("sleep");
+        let app = spawn(&mut f.kernel, "demo", "");
+        f.kernel.api_sleep_frames(app, 30);
+        assert_eq!(f.kernel.app(app).unwrap().wake_at_frame, 30);
+        f.kernel.api_sleep_frames(app, u64::MAX);
+        assert!(f.kernel.app(app).unwrap().wake_at_frame < u64::MAX, "must not overflow");
+    }
+
+    #[test]
+    fn fs_calls_are_confined_to_the_apps_sandbox() {
+        let mut f = fixture("fs");
+        let app = spawn(&mut f.kernel, "demo", "");
+        f.kernel.api_fs_write(app, "notes.txt", b"hello").unwrap();
+        assert_eq!(f.kernel.api_fs_read(app, "notes.txt").unwrap(), b"hello");
+        assert!(f.kernel.api_fs_read(app, "../../etc/passwd").is_err());
+        assert!(!f.kernel.api_fs_exists(app, "../../etc/passwd"));
+
+        // Without shared_fs the shared area is refused outright.
+        assert!(matches!(
+            f.kernel.api_fs_write(app, "shared/doc.txt", b"x"),
+            Err(ApiError::Fs(FsError::SharedDenied))
+        ));
+    }
+
+    #[test]
+    fn rngs_are_per_app_and_seedable() {
+        let mut f = fixture("rng");
+        let a = spawn(&mut f.kernel, "app-a", "");
+        let b = spawn(&mut f.kernel, "app-b", "");
+        f.kernel.api_rand_seed(a, 1234);
+        f.kernel.api_rand_seed(b, 1234);
+        let seq_a: Vec<i64> = (0..5).map(|_| f.kernel.api_rand_int(a, 0, 1_000_000)).collect();
+        let seq_b: Vec<i64> = (0..5).map(|_| f.kernel.api_rand_int(b, 0, 1_000_000)).collect();
+        assert_eq!(seq_a, seq_b, "same seed, same sequence, independent generators");
+    }
+
+    #[test]
+    fn titles_are_length_limited() {
+        let mut f = fixture("title");
+        let app = spawn(&mut f.kernel, "demo", "");
+        f.kernel.api_set_title(app, &"x".repeat(1000)).unwrap();
+        let win = f.kernel.window_of(app).unwrap();
+        assert_eq!(f.kernel.compositor.get(win).unwrap().title.chars().count(), 128);
+    }
+}

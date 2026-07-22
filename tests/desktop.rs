@@ -1,0 +1,264 @@
+//! End-to-end tests that boot the real system against the repository's own `packages/`
+//! directory and tick it, with no window involved.
+//!
+//! These are the tests that answer "does the thing actually work", as opposed to the
+//! unit tests, which answer "does this function behave".
+
+use std::path::{Path, PathBuf};
+
+use retros::display::FrameBuffer;
+use retros::system::System;
+
+/// The repository root: two levels up from `core/tests`.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+/// Boot against a scratch `user/` so tests never touch a real installation.
+///
+/// `packages/`, `configs/` and `ui/` are read-only at runtime, so they can be symlinked
+/// straight from the repository instead of copied.
+struct Install {
+    root: PathBuf,
+}
+
+impl Install {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("retros-it-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let repo = repo_root();
+        for dir in ["packages", "configs", "ui"] {
+            let target = repo.join(dir);
+            if target.exists() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, root.join(dir)).unwrap();
+                #[cfg(not(unix))]
+                copy_tree(&target, &root.join(dir));
+            }
+        }
+        Self { root }
+    }
+
+    fn boot(&self) -> System {
+        retros::boot_system(&self.root).expect("the system should boot")
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Run a few frames, as the real frame loop would.
+fn run_frames(system: &mut System, frames: usize) {
+    for _ in 0..frames {
+        let dt = {
+            let mut kernel = system.kernel.borrow_mut();
+            kernel.clock.tick()
+        };
+        system.tick_all(dt);
+        system.kernel.borrow_mut().input.begin_frame();
+    }
+}
+
+/// Composite the current state, the way `main.rs` does before presenting.
+fn composite(system: &System) -> FrameBuffer {
+    let kernel = system.kernel.borrow();
+    let (w, h) = kernel.screen;
+    let mut fb = FrameBuffer::new(w, h);
+    let font = kernel.font.clone();
+    kernel.compositor.composite(&mut fb, &font);
+    fb
+}
+
+fn distinct_colors(fb: &FrameBuffer) -> usize {
+    let mut seen: Vec<u32> = fb.pixels().to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    seen.len()
+}
+
+#[test]
+fn the_bundled_packages_all_parse_and_are_discovered() {
+    let install = Install::new("registry");
+    let system = install.boot();
+    let kernel = system.kernel.borrow();
+
+    for expected in [
+        "desktop-interface",
+        "file-manager",
+        "text-editor",
+        "console",
+        "profile-retro-crt",
+        "profile-modern",
+    ] {
+        assert!(kernel.registry.contains(expected), "{expected} should be discovered");
+    }
+}
+
+#[test]
+fn the_shell_boots_and_draws_a_taskbar() {
+    let install = Install::new("shell");
+    let mut system = install.boot();
+    system.launch("desktop-interface", "").expect("the shell should launch");
+
+    run_frames(&mut system, 3);
+
+    let kernel = system.kernel.borrow();
+    let shell = kernel.app_by_package("desktop-interface").expect("shell should be running");
+    let window = kernel.compositor.get(shell.window.unwrap()).unwrap();
+
+    // Full-screen, undecorated, floating above everything.
+    assert_eq!((window.width(), window.height()), kernel.screen);
+    assert!(window.flags.always_on_top);
+    assert!(!window.flags.decorated);
+
+    // The taskbar occupies the bottom strip; the middle of the screen stays transparent
+    // so app windows show through.
+    let bottom = window.buffer.get_pixel(4, kernel.screen.1 as i32 - 4);
+    assert!(bottom >> 24 > 0, "the taskbar should be opaque");
+    let middle = window.buffer.get_pixel(kernel.screen.0 as i32 / 2, kernel.screen.1 as i32 / 2);
+    assert_eq!(middle >> 24, 0, "the desktop area must stay transparent");
+}
+
+#[test]
+fn every_default_package_launches_and_draws_something() {
+    for package in ["console", "file-manager", "text-editor"] {
+        let install = Install::new(&format!("draw-{package}"));
+        let mut system = install.boot();
+        system.launch(package, "").unwrap_or_else(|e| panic!("{package} failed to launch: {e:#}"));
+
+        run_frames(&mut system, 3);
+
+        let kernel = system.kernel.borrow();
+        let app = kernel
+            .app_by_package(package)
+            .unwrap_or_else(|| panic!("{package} stopped running after a few frames"));
+        let window = kernel.compositor.get(app.window.unwrap()).unwrap();
+        assert!(
+            distinct_colors(&window.buffer) > 1,
+            "{package} drew nothing but a flat buffer"
+        );
+    }
+}
+
+#[test]
+fn several_packages_run_side_by_side_without_overlapping_exactly() {
+    let install = Install::new("multi");
+    let mut system = install.boot();
+    system.launch("desktop-interface", "").unwrap();
+    system.launch("console", "").unwrap();
+    system.launch("file-manager", "").unwrap();
+    system.launch("text-editor", "").unwrap();
+
+    run_frames(&mut system, 5);
+
+    let kernel = system.kernel.borrow();
+    assert_eq!(kernel.apps().count(), 4, "all four packages should still be running");
+
+    // Every decorated window should have been cascaded to its own position.
+    let mut positions: Vec<(i32, i32)> = kernel
+        .compositor
+        .windows()
+        .iter()
+        .filter(|w| w.flags.decorated)
+        .map(|w| (w.x, w.y))
+        .collect();
+    assert_eq!(positions.len(), 3);
+    positions.sort();
+    positions.dedup();
+    assert_eq!(positions.len(), 3, "cascaded windows must not land on top of each other");
+
+    // The shell must still be the topmost window despite the later launches.
+    let top = kernel.compositor.windows().last().unwrap();
+    assert_eq!(kernel.app(top.owner).unwrap().package_id, "desktop-interface");
+}
+
+#[test]
+fn the_composited_frame_contains_each_window() {
+    let install = Install::new("composite");
+    let mut system = install.boot();
+    system.launch("desktop-interface", "").unwrap();
+    system.launch("console", "").unwrap();
+    run_frames(&mut system, 3);
+
+    let fb = composite(&system);
+    assert!(distinct_colors(&fb) > 3, "the composed frame looks empty");
+
+    // The console's content should be visible at its own screen position.
+    let kernel = system.kernel.borrow();
+    let console = kernel.app_by_package("console").unwrap();
+    let window = kernel.compositor.get(console.window.unwrap()).unwrap();
+    let sample = fb.get_pixel(window.x + 2, window.y + 2);
+    assert_eq!(
+        sample,
+        window.buffer.get_pixel(2, 2),
+        "the console's pixels should appear at its screen position"
+    );
+}
+
+#[test]
+fn the_file_manager_can_hand_a_document_to_the_text_editor() {
+    let install = Install::new("handoff");
+    let mut system = install.boot();
+
+    // A document in the shared area, as if the user had saved one.
+    let shared = install.root.join("user/data/shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), b"hello from the file manager").unwrap();
+
+    system.launch("file-manager", "").unwrap();
+    run_frames(&mut system, 2);
+
+    // Launching the editor with a path is exactly what the file manager does on click.
+    system.launch("text-editor", "shared/notes.txt").unwrap();
+    run_frames(&mut system, 2);
+
+    let kernel = system.kernel.borrow();
+    let editor = kernel.app_by_package("text-editor").expect("the editor should be running");
+    let window = kernel.compositor.get(editor.window.unwrap()).unwrap();
+    assert!(
+        window.title.contains("notes.txt"),
+        "the editor should have opened the handed-over file, title was {:?}",
+        window.title
+    );
+}
+
+#[test]
+fn a_package_that_is_already_running_is_focused_rather_than_started_twice() {
+    let install = Install::new("singleton");
+    let mut system = install.boot();
+    system.launch("console", "").unwrap();
+    run_frames(&mut system, 1);
+
+    let first = system.kernel.borrow().app_by_package("console").unwrap().id;
+
+    // Ask for it again the way an app would, through the queued API.
+    system.kernel.borrow_mut().request_launch("console".into(), String::new(), first);
+    run_frames(&mut system, 2);
+
+    let kernel = system.kernel.borrow();
+    assert_eq!(kernel.apps().filter(|a| a.package_id == "console").count(), 1);
+    assert_eq!(kernel.app_by_package("console").unwrap().id, first, "same instance");
+}
+
+#[test]
+fn closing_an_app_removes_its_window_and_data_stays_put() {
+    let install = Install::new("close");
+    let mut system = install.boot();
+    let id = system.launch("console", "").unwrap();
+    run_frames(&mut system, 1);
+
+    let window = system.kernel.borrow().window_of(id).unwrap();
+    system.kernel.borrow_mut().request_close(id);
+    run_frames(&mut system, 1);
+
+    let kernel = system.kernel.borrow();
+    assert!(kernel.app(id).is_none(), "the app should be gone");
+    assert!(kernel.compositor.get(window).is_none(), "its window should be gone");
+    // The sandbox directory survives: closing an app is not uninstalling it.
+    assert!(install.root.join("user/data/console").is_dir());
+}

@@ -1,0 +1,302 @@
+//! A plain CPU pixel buffer plus the drawing primitives exposed by the `display_*` API.
+//!
+//! Pixels are `0xAARRGGBB`. The alpha byte is meaningful while drawing (sprites, font
+//! glyphs) and simply ignored by `softbuffer` at present time.
+
+use super::{blend, Font};
+
+#[derive(Debug, Clone)]
+pub struct FrameBuffer {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+
+impl FrameBuffer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        Self { width, height, pixels: vec![0xFF00_0000; (width * height) as usize] }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        &mut self.pixels
+    }
+
+    /// Resize, discarding contents. No-op if the size is unchanged.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if width == self.width && height == self.height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.pixels.clear();
+        self.pixels.resize((width * height) as usize, 0xFF00_0000);
+    }
+
+    pub fn clear(&mut self, color: u32) {
+        self.pixels.fill(color);
+    }
+
+    #[inline]
+    fn index(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return None;
+        }
+        Some(y as usize * self.width as usize + x as usize)
+    }
+
+    /// Write a pixel, alpha-blending it over what is already there.
+    #[inline]
+    pub fn draw_pixel(&mut self, x: i32, y: i32, color: u32) {
+        if let Some(i) = self.index(x, y) {
+            self.pixels[i] = blend(self.pixels[i], color);
+        }
+    }
+
+    /// Write a pixel, replacing whatever is there. Used by fast internal paths.
+    #[inline]
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: u32) {
+        if let Some(i) = self.index(x, y) {
+            self.pixels[i] = color;
+        }
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: i32, y: i32) -> u32 {
+        self.index(x, y).map_or(0, |i| self.pixels[i])
+    }
+
+    pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, filled: bool) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if filled {
+            // Clip once, then write spans directly instead of per-pixel bounds checks.
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = (x + w).min(self.width as i32);
+            let y1 = (y + h).min(self.height as i32);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let opaque = super::alpha_of(color) == 255;
+            for row in y0..y1 {
+                let start = row as usize * self.width as usize;
+                let span = &mut self.pixels[start + x0 as usize..start + x1 as usize];
+                if opaque {
+                    span.fill(color);
+                } else {
+                    for px in span {
+                        *px = blend(*px, color);
+                    }
+                }
+            }
+        } else {
+            for px in x..x + w {
+                self.draw_pixel(px, y, color);
+                self.draw_pixel(px, y + h - 1, color);
+            }
+            for py in y..y + h {
+                self.draw_pixel(x, py, color);
+                self.draw_pixel(x + w - 1, py, color);
+            }
+        }
+    }
+
+    pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        // Bresenham.
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        loop {
+            self.draw_pixel(x, y, color);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// Draw text with the top-left of the first glyph cell at `(x, y)`.
+    ///
+    /// `\n` moves down one cell and back to `x`. Characters outside the atlas render as
+    /// nothing rather than as a box, so a partial font degrades quietly.
+    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, font: &Font) {
+        let (cw, ch) = (font.cell_width() as i32, font.cell_height() as i32);
+        let (mut cx, mut cy) = (x, y);
+        for c in text.chars() {
+            if c == '\n' {
+                cx = x;
+                cy += ch;
+                continue;
+            }
+            font.draw_glyph(self, cx, cy, c, color);
+            cx += cw;
+        }
+    }
+
+    /// Copy another buffer in at `(x, y)`, alpha-blending each pixel.
+    pub fn blit(&mut self, src: &FrameBuffer, x: i32, y: i32) {
+        self.blit_region(src, x, y, 0, 0, src.width, src.height);
+    }
+
+    pub fn blit_region(
+        &mut self,
+        src: &FrameBuffer,
+        dst_x: i32,
+        dst_y: i32,
+        src_x: u32,
+        src_y: u32,
+        w: u32,
+        h: u32,
+    ) {
+        for row in 0..h {
+            let sy = src_y + row;
+            if sy >= src.height {
+                break;
+            }
+            let dy = dst_y + row as i32;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            for col in 0..w {
+                let sx = src_x + col;
+                if sx >= src.width {
+                    break;
+                }
+                let dx = dst_x + col as i32;
+                let color = src.pixels[(sy * src.width + sx) as usize];
+                self.draw_pixel(dx, dy, color);
+            }
+        }
+    }
+
+    /// Scale `src` into this buffer's `(dst_x, dst_y, dst_w, dst_h)` rectangle.
+    ///
+    /// `smooth` picks bilinear sampling; otherwise nearest-neighbour, which is what keeps
+    /// a low internal resolution looking like crisp chunky pixels rather than mush.
+    pub fn blit_scaled(
+        &mut self,
+        src: &FrameBuffer,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+        smooth: bool,
+    ) {
+        if dst_w == 0 || dst_h == 0 {
+            return;
+        }
+        let x_ratio = src.width as f32 / dst_w as f32;
+        let y_ratio = src.height as f32 / dst_h as f32;
+
+        for row in 0..dst_h {
+            let dy = dst_y + row as i32;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            let sy_f = (row as f32 + 0.5) * y_ratio - 0.5;
+            for col in 0..dst_w {
+                let dx = dst_x + col as i32;
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                let sx_f = (col as f32 + 0.5) * x_ratio - 0.5;
+                let color = if smooth {
+                    src.sample_bilinear(sx_f, sy_f)
+                } else {
+                    src.get_pixel(sx_f.round() as i32, sy_f.round() as i32)
+                };
+                self.pixels[dy as usize * self.width as usize + dx as usize] = color;
+            }
+        }
+    }
+
+    fn sample_bilinear(&self, x: f32, y: f32) -> u32 {
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let clamp_x = |v: i32| v.clamp(0, self.width as i32 - 1);
+        let clamp_y = |v: i32| v.clamp(0, self.height as i32 - 1);
+
+        let c00 = self.get_pixel(clamp_x(x0), clamp_y(y0));
+        let c10 = self.get_pixel(clamp_x(x0 + 1), clamp_y(y0));
+        let c01 = self.get_pixel(clamp_x(x0), clamp_y(y0 + 1));
+        let c11 = self.get_pixel(clamp_x(x0 + 1), clamp_y(y0 + 1));
+
+        let lerp_channel = |shift: u32| {
+            let ch = |c: u32| ((c >> shift) & 0xFF) as f32;
+            let top = ch(c00) * (1.0 - fx) + ch(c10) * fx;
+            let bottom = ch(c01) * (1.0 - fx) + ch(c11) * fx;
+            (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u32
+        };
+        0xFF00_0000 | (lerp_channel(16) << 16) | (lerp_channel(8) << 8) | lerp_channel(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filled_rect_is_clipped_to_bounds() {
+        let mut fb = FrameBuffer::new(4, 4);
+        fb.clear(0xFF00_0000);
+        fb.draw_rect(-2, -2, 4, 4, 0xFFFF_0000, true);
+        assert_eq!(fb.get_pixel(0, 0), 0xFFFF_0000);
+        assert_eq!(fb.get_pixel(1, 1), 0xFFFF_0000);
+        assert_eq!(fb.get_pixel(2, 2), 0xFF00_0000);
+    }
+
+    #[test]
+    fn transparent_pixels_leave_destination_untouched() {
+        let mut fb = FrameBuffer::new(2, 2);
+        fb.clear(0xFF00_00FF);
+        fb.draw_pixel(0, 0, 0x0000_FF00);
+        assert_eq!(fb.get_pixel(0, 0), 0xFF00_00FF);
+    }
+
+    #[test]
+    fn half_alpha_blends_halfway() {
+        let mut fb = FrameBuffer::new(1, 1);
+        fb.clear(0xFF00_0000);
+        fb.draw_pixel(0, 0, 0x80FF_FFFF);
+        let px = fb.get_pixel(0, 0);
+        let r = (px >> 16) & 0xFF;
+        assert!((126..=130).contains(&r), "expected ~128, got {r}");
+    }
+
+    #[test]
+    fn nearest_scaling_doubles_each_pixel() {
+        let mut src = FrameBuffer::new(2, 1);
+        src.set_pixel(0, 0, 0xFFFF_0000);
+        src.set_pixel(1, 0, 0xFF00_FF00);
+        let mut dst = FrameBuffer::new(4, 2);
+        dst.blit_scaled(&src, 0, 0, 4, 2, false);
+        assert_eq!(dst.get_pixel(0, 0), 0xFFFF_0000);
+        assert_eq!(dst.get_pixel(1, 1), 0xFFFF_0000);
+        assert_eq!(dst.get_pixel(2, 0), 0xFF00_FF00);
+        assert_eq!(dst.get_pixel(3, 1), 0xFF00_FF00);
+    }
+}

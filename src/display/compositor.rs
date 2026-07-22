@@ -1,0 +1,388 @@
+//! The software compositor: a z-ordered list of virtual windows blitted into one shared
+//! framebuffer, with chrome and cursor drawn on top (plans.md §3.1).
+//!
+//! This module deliberately implements *mechanism only*. Where a window sits, which one is
+//! focused, and how dragging feels are decided by the `desktop-interface` package through
+//! the window-management API; the compositor just moves, raises and draws.
+
+use crate::runtime::AppId;
+
+use super::window::WindowId;
+use super::{rgb, Font, FrameBuffer, VirtualWindow, WindowFlags};
+
+/// Colors and metrics for window chrome, supplied by `theme.toml`.
+#[derive(Debug, Clone)]
+pub struct ChromeTheme {
+    pub title_bar_height: u32,
+    pub border_width: u32,
+    pub title_active: u32,
+    pub title_inactive: u32,
+    pub title_text_active: u32,
+    pub title_text_inactive: u32,
+    pub border: u32,
+    pub close_button: u32,
+    pub close_button_glyph: u32,
+    pub desktop_background: u32,
+    pub shadow: u32,
+}
+
+impl Default for ChromeTheme {
+    fn default() -> Self {
+        Self {
+            title_bar_height: 12,
+            border_width: 1,
+            title_active: rgb(0x30, 0x50, 0x90),
+            title_inactive: rgb(0x50, 0x50, 0x58),
+            title_text_active: rgb(0xFF, 0xFF, 0xFF),
+            title_text_inactive: rgb(0xB0, 0xB0, 0xB8),
+            border: rgb(0x18, 0x18, 0x20),
+            close_button: rgb(0xC0, 0x40, 0x40),
+            close_button_glyph: rgb(0xFF, 0xFF, 0xFF),
+            desktop_background: rgb(0x18, 0x20, 0x30),
+            shadow: 0x5000_0000,
+        }
+    }
+}
+
+pub struct Compositor {
+    /// Bottom to top. The last entry is the topmost window.
+    windows: Vec<VirtualWindow>,
+    next_id: WindowId,
+    focused: Option<WindowId>,
+    pub theme: ChromeTheme,
+    /// Where the next window without an explicit position is placed.
+    cascade: i32,
+}
+
+impl Compositor {
+    pub fn new(theme: ChromeTheme) -> Self {
+        Self { windows: Vec::new(), next_id: 1, focused: None, theme, cascade: 0 }
+    }
+
+    pub fn create_window(
+        &mut self,
+        owner: AppId,
+        title: impl Into<String>,
+        w: u32,
+        h: u32,
+        flags: WindowFlags,
+        screen: (u32, u32),
+    ) -> WindowId {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let mut window = VirtualWindow::new(id, owner, title.into(), w, h);
+        window.flags = flags;
+
+        if flags.decorated {
+            // Cascade so a second window never lands exactly on top of the first.
+            let step = 16;
+            let margin = self.theme.title_bar_height as i32 + 4;
+            let max_x = (screen.0 as i32 - w as i32 - 8).max(margin);
+            let max_y = (screen.1 as i32 - h as i32 - 8).max(margin);
+            window.x = (margin + self.cascade * step).min(max_x);
+            window.y = (margin + self.cascade * step).min(max_y);
+            self.cascade = (self.cascade + 1) % 8;
+        }
+
+        self.windows.push(window);
+        self.enforce_layers();
+        // An always-on-top overlay is chrome, not something the user switched to, so it
+        // must not steal focus from whatever they were working in.
+        if !flags.always_on_top {
+            self.focused = Some(id);
+        }
+        id
+    }
+
+    /// Keep every `always_on_top` window above every ordinary one, preserving the
+    /// relative order within each layer. Called after anything that reorders windows.
+    fn enforce_layers(&mut self) {
+        // `sort_by_key` is stable, so this only moves windows between layers.
+        self.windows.sort_by_key(|w| w.flags.always_on_top);
+    }
+
+    pub fn destroy_window(&mut self, id: WindowId) -> bool {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        self.windows.remove(pos);
+        if self.focused == Some(id) {
+            self.focused = self.windows.last().map(|w| w.id);
+        }
+        true
+    }
+
+    pub fn destroy_windows_of(&mut self, owner: AppId) {
+        self.windows.retain(|w| w.owner != owner);
+        if self.focused.is_some_and(|id| self.get(id).is_none()) {
+            self.focused = self.windows.last().map(|w| w.id);
+        }
+    }
+
+    pub fn get(&self, id: WindowId) -> Option<&VirtualWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: WindowId) -> Option<&mut VirtualWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    /// The first window belonging to an app. One app owns one window in practice, but the
+    /// data model does not forbid more.
+    pub fn window_of(&self, owner: AppId) -> Option<WindowId> {
+        self.windows.iter().find(|w| w.owner == owner).map(|w| w.id)
+    }
+
+    pub fn windows(&self) -> &[VirtualWindow] {
+        &self.windows
+    }
+
+    pub fn ids_bottom_to_top(&self) -> Vec<WindowId> {
+        self.windows.iter().map(|w| w.id).collect()
+    }
+
+    pub fn focused(&self) -> Option<WindowId> {
+        self.focused
+    }
+
+    pub fn focused_owner(&self) -> Option<AppId> {
+        self.focused.and_then(|id| self.get(id)).map(|w| w.owner)
+    }
+
+    pub fn set_focus(&mut self, id: WindowId) -> bool {
+        if self.get(id).is_some() {
+            self.focused = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Move a window to the top of the z-order.
+    pub fn raise(&mut self, id: WindowId) -> bool {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let window = self.windows.remove(pos);
+        self.windows.push(window);
+        self.enforce_layers();
+        true
+    }
+
+    pub fn lower(&mut self, id: WindowId) -> bool {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let window = self.windows.remove(pos);
+        self.windows.insert(0, window);
+        self.enforce_layers();
+        true
+    }
+
+    /// Topmost visible window whose chrome-inclusive rect contains the point.
+    ///
+    /// `skip_owner` excludes one app's own windows. The shell passes itself: its taskbar
+    /// surface covers the whole screen, so without this every hit test would answer
+    /// "the shell" and it could never find the window the user actually clicked.
+    pub fn window_at_excluding(
+        &self,
+        x: i32,
+        y: i32,
+        skip_owner: Option<AppId>,
+    ) -> Option<WindowId> {
+        let (bar, border) = (self.theme.title_bar_height, self.theme.border_width);
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| {
+                w.flags.visible
+                    && Some(w.owner) != skip_owner
+                    && w.outer_rect(bar, border).contains(x, y)
+            })
+            .map(|w| w.id)
+    }
+
+    pub fn window_at(&self, x: i32, y: i32) -> Option<WindowId> {
+        self.window_at_excluding(x, y, None)
+    }
+
+    /// Draw every visible window, bottom to top, into `fb`.
+    pub fn composite(&self, fb: &mut FrameBuffer, font: &Font) {
+        fb.clear(self.theme.desktop_background);
+
+        for window in self.windows.iter().filter(|w| w.flags.visible) {
+            if window.flags.decorated {
+                self.draw_chrome(fb, window, font, self.focused == Some(window.id));
+            }
+            fb.blit(&window.buffer, window.x, window.y);
+        }
+    }
+
+    fn draw_chrome(&self, fb: &mut FrameBuffer, w: &VirtualWindow, font: &Font, active: bool) {
+        let (bar_h, border) = (self.theme.title_bar_height, self.theme.border_width);
+        let outer = w.outer_rect(bar_h, border);
+
+        // A soft drop shadow, offset down-right, sells the stacking order.
+        fb.draw_rect(
+            outer.x + 2,
+            outer.y + 2,
+            outer.w as i32,
+            outer.h as i32,
+            self.theme.shadow,
+            true,
+        );
+
+        fb.draw_rect(outer.x, outer.y, outer.w as i32, outer.h as i32, self.theme.border, true);
+
+        let bar = w.title_bar_rect(bar_h, border).expect("decorated window has a title bar");
+        let bar_color = if active { self.theme.title_active } else { self.theme.title_inactive };
+        fb.draw_rect(bar.x, bar.y, bar.w as i32, bar.h as i32, bar_color, true);
+
+        let text_color =
+            if active { self.theme.title_text_active } else { self.theme.title_text_inactive };
+        let text_y = bar.y + (bar_h as i32 - font.cell_height() as i32) / 2;
+        let close = w.close_button_rect(bar_h, border);
+
+        // Clip the title so it can never run into the close box.
+        let available = close
+            .map(|c| (c.x - bar.x - 4).max(0) as u32)
+            .unwrap_or(bar.w)
+            .saturating_sub(2);
+        let max_chars = (available / font.cell_width().max(1)) as usize;
+        let title: String = w.title.chars().take(max_chars).collect();
+        fb.draw_text(bar.x + 2, text_y, &title, text_color, font);
+
+        if let Some(c) = close {
+            fb.draw_rect(c.x, c.y, c.w as i32, c.h as i32, self.theme.close_button, true);
+            let gx = c.x + (c.w as i32 - font.cell_width() as i32) / 2;
+            let gy = c.y + (c.h as i32 - font.cell_height() as i32) / 2;
+            fb.draw_text(gx, gy, "x", self.theme.close_button_glyph, font);
+        }
+    }
+}
+
+/// The built-in arrow cursor, drawn last so it is always on top.
+///
+/// `#` is the fill, `.` the outline; anything else is transparent.
+const CURSOR: [&str; 16] = [
+    "#...............",
+    "##..............",
+    "#.#.............",
+    "#..#............",
+    "#...#...........",
+    "#....#..........",
+    "#.....#.........",
+    "#......#........",
+    "#.......#.......",
+    "#........#......",
+    "#.....#####.....",
+    "#..#..#.........",
+    "#.#.#..#........",
+    "##..#..#........",
+    "#....#..#.......",
+    ".....#..#.......",
+];
+
+pub fn draw_cursor(fb: &mut FrameBuffer, x: i32, y: i32, fill: u32, outline: u32) {
+    for (row, line) in CURSOR.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let color = match ch {
+                '#' => outline,
+                '.' => fill,
+                _ => continue,
+            };
+            fb.draw_pixel(x + col as i32, y + row as i32, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comp() -> Compositor {
+        Compositor::new(ChromeTheme::default())
+    }
+
+    #[test]
+    fn raise_puts_a_window_on_top_of_the_z_order() {
+        let mut c = comp();
+        let a = c.create_window(0, "a", 40, 30, WindowFlags::default(), (320, 200));
+        let b = c.create_window(1, "b", 40, 30, WindowFlags::default(), (320, 200));
+        assert_eq!(c.ids_bottom_to_top(), vec![a, b]);
+        c.raise(a);
+        assert_eq!(c.ids_bottom_to_top(), vec![b, a]);
+        c.lower(a);
+        assert_eq!(c.ids_bottom_to_top(), vec![a, b]);
+    }
+
+    #[test]
+    fn hit_testing_prefers_the_topmost_window() {
+        let mut c = comp();
+        let a = c.create_window(0, "a", 100, 100, WindowFlags::default(), (320, 200));
+        let b = c.create_window(1, "b", 100, 100, WindowFlags::default(), (320, 200));
+        let (bx, by) = {
+            let w = c.get(b).unwrap();
+            (w.x + 5, w.y + 5)
+        };
+        assert_eq!(c.window_at(bx, by), Some(b));
+        c.raise(a);
+        // `a` cascades to a different spot, so only test the shared region.
+        let overlap = c.get(a).unwrap();
+        let (ox, oy) = (overlap.x + 5, overlap.y + 5);
+        assert_eq!(c.window_at(ox, oy), Some(a));
+    }
+
+    #[test]
+    fn destroying_the_focused_window_moves_focus_to_the_new_top() {
+        let mut c = comp();
+        let a = c.create_window(0, "a", 40, 30, WindowFlags::default(), (320, 200));
+        let b = c.create_window(1, "b", 40, 30, WindowFlags::default(), (320, 200));
+        assert_eq!(c.focused(), Some(b));
+        assert!(c.destroy_window(b));
+        assert_eq!(c.focused(), Some(a));
+    }
+
+    #[test]
+    fn destroying_an_app_removes_all_its_windows() {
+        let mut c = comp();
+        c.create_window(7, "a", 40, 30, WindowFlags::default(), (320, 200));
+        c.create_window(7, "b", 40, 30, WindowFlags::default(), (320, 200));
+        c.create_window(9, "c", 40, 30, WindowFlags::default(), (320, 200));
+        c.destroy_windows_of(7);
+        assert_eq!(c.windows().len(), 1);
+        assert_eq!(c.focused_owner(), Some(9));
+    }
+
+    #[test]
+    fn invisible_windows_are_not_hit_tested() {
+        let mut c = comp();
+        let a = c.create_window(0, "a", 100, 100, WindowFlags::default(), (320, 200));
+        let (x, y) = {
+            let w = c.get(a).unwrap();
+            (w.x + 5, w.y + 5)
+        };
+        assert_eq!(c.window_at(x, y), Some(a));
+        c.get_mut(a).unwrap().flags.visible = false;
+        assert_eq!(c.window_at(x, y), None);
+    }
+
+    #[test]
+    fn compositing_draws_window_content_at_its_screen_position() {
+        let mut c = comp();
+        let mut flags = WindowFlags::default();
+        flags.decorated = false;
+        let id = c.create_window(0, "a", 10, 10, flags, (320, 200));
+        {
+            let w = c.get_mut(id).unwrap();
+            w.x = 20;
+            w.y = 30;
+            w.buffer.clear(rgb(0xFF, 0x00, 0x00));
+        }
+        let mut fb = FrameBuffer::new(320, 200);
+        c.composite(&mut fb, &Font::builtin());
+        assert_eq!(fb.get_pixel(20, 30), rgb(0xFF, 0x00, 0x00));
+        assert_eq!(fb.get_pixel(19, 30), c.theme.desktop_background);
+    }
+}

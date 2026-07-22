@@ -1,0 +1,391 @@
+//! The kernel: the single owner of every piece of engine state an app can observe.
+//!
+//! Apps never touch these subsystems directly. Every path in and out goes through the
+//! methods in `api`, which take the calling [`AppId`] and enforce the manifest's
+//! permissions. Keeping all of that state in one struct is what lets the three language
+//! bindings be thin adapters over one implementation instead of three parallel ones.
+
+use std::collections::BTreeMap;
+
+use crate::boot::Paths;
+use crate::config::{SystemConfig, ThemeConfig};
+use crate::display::window::WindowId;
+use crate::display::{Compositor, DisplayConfig, Font};
+use crate::fs::Sandbox;
+use crate::input::InputState;
+use crate::manifest::Manifest;
+use crate::memory::MemoryStore;
+use crate::random::AppRandom;
+use crate::registry::Registry;
+use crate::runtime::{AppId, AppInfo};
+use crate::time::Clock;
+
+/// A launch requested by an app, carried out by the frame loop between ticks so that an
+/// app is never loaded while its launcher is still on the stack.
+#[derive(Debug, Clone)]
+pub struct PendingLaunch {
+    pub package_id: String,
+    pub args: String,
+    /// Who asked, for logging.
+    pub requested_by: AppId,
+}
+
+pub struct Kernel {
+    pub paths: Paths,
+    pub config: SystemConfig,
+    pub theme: ThemeConfig,
+    pub registry: Registry,
+    pub compositor: Compositor,
+    pub input: InputState,
+    pub clock: Clock,
+    pub memory: MemoryStore,
+    pub font: Font,
+    pub display: DisplayConfig,
+    /// Current framebuffer size in logical pixels.
+    pub screen: (u32, u32),
+    /// Set by `exit()`; the frame loop shuts down at the end of the frame.
+    pub quit: bool,
+
+    apps: BTreeMap<AppId, AppInfo>,
+    next_app_id: AppId,
+    pending_launches: Vec<PendingLaunch>,
+    /// Apps that asked to close, retired between frames like launches.
+    pending_closes: Vec<AppId>,
+}
+
+impl Kernel {
+    pub fn new(
+        paths: Paths,
+        config: SystemConfig,
+        theme: ThemeConfig,
+        registry: Registry,
+        display: DisplayConfig,
+        font: Font,
+        screen: (u32, u32),
+    ) -> Self {
+        let compositor = Compositor::new(theme.chrome());
+        let mut kernel = Self {
+            paths,
+            config,
+            theme,
+            registry,
+            compositor,
+            input: InputState::new(),
+            clock: Clock::new(),
+            memory: MemoryStore::new(),
+            font,
+            display,
+            screen,
+            quit: false,
+            apps: BTreeMap::new(),
+            next_app_id: 1,
+            pending_launches: Vec::new(),
+            pending_closes: Vec::new(),
+        };
+        kernel.publish_theme();
+        kernel
+    }
+
+    /// Push the theme into shared memory so `desktop-interface` can read it without a
+    /// filesystem permission (plans.md §3.6, §4.3).
+    pub fn publish_theme(&mut self) {
+        for (key, value) in self.theme.as_shared_entries() {
+            self.memory.set_shared(&format!("theme.{key}"), &value);
+        }
+    }
+
+    pub fn app(&self, id: AppId) -> Option<&AppInfo> {
+        self.apps.get(&id)
+    }
+
+    pub fn app_mut(&mut self, id: AppId) -> Option<&mut AppInfo> {
+        self.apps.get_mut(&id)
+    }
+
+    pub fn app_by_package(&self, package_id: &str) -> Option<&AppInfo> {
+        self.apps.values().find(|a| a.package_id == package_id)
+    }
+
+    pub fn apps(&self) -> impl Iterator<Item = &AppInfo> {
+        self.apps.values()
+    }
+
+    pub fn app_ids(&self) -> Vec<AppId> {
+        self.apps.keys().copied().collect()
+    }
+
+    /// Register a newly loaded app and hand back its id.
+    pub fn register_app(
+        &mut self,
+        package_id: String,
+        manifest: Manifest,
+        root: std::path::PathBuf,
+        args: String,
+    ) -> AppId {
+        let id = self.next_app_id;
+        self.next_app_id += 1;
+
+        let sandbox =
+            Sandbox::new(&self.paths.user_data, &package_id, manifest.permissions.shared_fs);
+        if let Err(e) = sandbox.ensure_root() {
+            eprintln!("retros: could not create the data directory for {package_id}: {e}");
+        }
+
+        self.apps.insert(
+            id,
+            AppInfo {
+                id,
+                package_id,
+                manifest,
+                root,
+                window: None,
+                sandbox,
+                rng: AppRandom::new(),
+                wake_at_frame: 0,
+                alive: true,
+                args,
+                sprites: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// Forget an app and everything belonging to it.
+    pub fn remove_app(&mut self, id: AppId) -> Option<AppInfo> {
+        let info = self.apps.remove(&id)?;
+        self.compositor.destroy_windows_of(id);
+        self.memory.clear_private(&info.package_id);
+        Some(info)
+    }
+
+    /// Whether this app should be ticked this frame.
+    ///
+    /// Unfocused apps still tick — a clock that froze whenever you clicked elsewhere
+    /// would be useless. What focus gates is *input*, not execution. Sleeping apps
+    /// (`sleep_frames`) and hidden apps without `background_tick` are skipped.
+    pub fn should_tick(&self, id: AppId) -> bool {
+        let Some(app) = self.app(id) else { return false };
+        if !app.alive || app.is_sleeping(self.clock.frame()) {
+            return false;
+        }
+        let visible = app
+            .window
+            .and_then(|w| self.compositor.get(w))
+            .is_some_and(|w| w.flags.visible);
+        visible || app.manifest.permissions.background_tick
+    }
+
+    /// Whether this app may read input right now: it owns the focused window, or it holds
+    /// `global_input` (plans.md §3.2).
+    pub fn can_read_input(&self, id: AppId) -> bool {
+        let Some(app) = self.app(id) else { return false };
+        if app.manifest.permissions.global_input {
+            return true;
+        }
+        self.compositor.focused_owner() == Some(id)
+    }
+
+    pub fn window_of(&self, id: AppId) -> Option<WindowId> {
+        self.app(id).and_then(|a| a.window)
+    }
+
+    pub fn request_launch(&mut self, package_id: String, args: String, requested_by: AppId) {
+        self.pending_launches.push(PendingLaunch { package_id, args, requested_by });
+    }
+
+    pub fn take_pending_launches(&mut self) -> Vec<PendingLaunch> {
+        std::mem::take(&mut self.pending_launches)
+    }
+
+    pub fn request_close(&mut self, id: AppId) {
+        if let Some(app) = self.app_mut(id) {
+            app.alive = false;
+        }
+        self.pending_closes.push(id);
+    }
+
+    pub fn take_pending_closes(&mut self) -> Vec<AppId> {
+        std::mem::take(&mut self.pending_closes)
+    }
+
+    /// Resize the framebuffer and let any fullscreen window follow it.
+    pub fn set_screen_size(&mut self, width: u32, height: u32) {
+        self.screen = (width.max(1), height.max(1));
+        let fullscreen: Vec<(WindowId, bool)> = self
+            .apps
+            .values()
+            .filter_map(|a| Some((a.window?, a.manifest.window.fullscreen)))
+            .filter(|(_, fs)| *fs)
+            .collect();
+        for (id, _) in fullscreen {
+            if let Some(window) = self.compositor.get_mut(id) {
+                window.x = 0;
+                window.y = 0;
+                window.resize(width, height);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::{DisplayConfig, Font, WindowFlags};
+    use std::path::PathBuf;
+
+    fn kernel() -> Kernel {
+        let root = std::env::temp_dir().join(format!("retros-kernel-{}", std::process::id()));
+        let paths = Paths::from_root(root);
+        std::fs::create_dir_all(&paths.user_data).ok();
+        Kernel::new(
+            paths,
+            SystemConfig::default(),
+            ThemeConfig::default(),
+            Registry::new(),
+            DisplayConfig::default(),
+            Font::builtin(),
+            (320, 200),
+        )
+    }
+
+    fn manifest(id: &str, extra: &str) -> Manifest {
+        Manifest::parse(&format!(
+            "[package]\nid = \"{id}\"\nkind = \"lua\"\nentry = \"m.lua\"\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn registering_apps_hands_out_distinct_ids() {
+        let mut k = kernel();
+        let a = k.register_app("a".into(), manifest("a", ""), PathBuf::from("/a"), String::new());
+        let b = k.register_app("b".into(), manifest("b", ""), PathBuf::from("/b"), String::new());
+        assert_ne!(a, b);
+        assert_eq!(k.app(a).unwrap().package_id, "a");
+        assert_eq!(k.app_ids().len(), 2);
+    }
+
+    #[test]
+    fn removing_an_app_drops_its_windows_and_private_memory() {
+        let mut k = kernel();
+        let id = k.register_app("a".into(), manifest("a", ""), PathBuf::from("/a"), String::new());
+        let win = k.compositor.create_window(id, "a", 40, 30, WindowFlags::default(), (320, 200));
+        k.app_mut(id).unwrap().window = Some(win);
+        k.memory.set("a", "k", "v");
+
+        k.remove_app(id);
+        assert!(k.app(id).is_none());
+        assert!(k.compositor.get(win).is_none());
+        assert_eq!(k.memory.get("a", "k"), None);
+    }
+
+    #[test]
+    fn the_theme_is_published_into_shared_memory_at_startup() {
+        let k = kernel();
+        assert!(k.memory.get_shared("theme.accent").is_some());
+        assert_eq!(k.memory.get_shared("theme.name"), Some("default"));
+    }
+
+    #[test]
+    fn input_is_gated_on_focus_unless_global_input_is_granted() {
+        let mut k = kernel();
+        let shell = k.register_app(
+            "shell".into(),
+            manifest("shell", "[permissions]\nglobal_input = true"),
+            PathBuf::from("/shell"),
+            String::new(),
+        );
+        let app = k.register_app("app".into(), manifest("app", ""), PathBuf::from("/app"), String::new());
+
+        let w = k.compositor.create_window(app, "app", 40, 30, WindowFlags::default(), (320, 200));
+        k.app_mut(app).unwrap().window = Some(w);
+        k.compositor.set_focus(w);
+
+        assert!(k.can_read_input(app), "focused app reads input");
+        assert!(k.can_read_input(shell), "global_input bypasses focus");
+
+        let other = k.compositor.create_window(shell, "s", 40, 30, WindowFlags::default(), (320, 200));
+        k.compositor.set_focus(other);
+        assert!(!k.can_read_input(app), "unfocused app is cut off from input");
+    }
+
+    #[test]
+    fn sleeping_apps_are_skipped_until_their_wake_frame() {
+        let mut k = kernel();
+        let id = k.register_app("a".into(), manifest("a", "[permissions]\nbackground_tick = true"), PathBuf::from("/a"), String::new());
+        assert!(k.should_tick(id));
+        k.app_mut(id).unwrap().wake_at_frame = 5;
+        assert!(!k.should_tick(id));
+        for _ in 0..5 {
+            k.clock.tick();
+        }
+        assert!(k.should_tick(id));
+    }
+
+    #[test]
+    fn hidden_apps_only_tick_with_the_background_permission() {
+        let mut k = kernel();
+        let plain = k.register_app("a".into(), manifest("a", ""), PathBuf::from("/a"), String::new());
+        let w = k.compositor.create_window(plain, "a", 40, 30, WindowFlags::default(), (320, 200));
+        k.app_mut(plain).unwrap().window = Some(w);
+        assert!(k.should_tick(plain));
+        k.compositor.get_mut(w).unwrap().flags.visible = false;
+        assert!(!k.should_tick(plain));
+
+        let bg = k.register_app(
+            "b".into(),
+            manifest("b", "[permissions]\nbackground_tick = true"),
+            PathBuf::from("/b"),
+            String::new(),
+        );
+        assert!(k.should_tick(bg), "background_tick keeps a windowless app running");
+    }
+
+    #[test]
+    fn dead_apps_stop_ticking() {
+        let mut k = kernel();
+        let id = k.register_app("a".into(), manifest("a", "[permissions]\nbackground_tick = true"), PathBuf::from("/a"), String::new());
+        assert!(k.should_tick(id));
+        k.request_close(id);
+        assert!(!k.should_tick(id));
+        assert_eq!(k.take_pending_closes(), vec![id]);
+        assert!(k.take_pending_closes().is_empty(), "the queue drains");
+    }
+
+    #[test]
+    fn launch_requests_queue_until_the_frame_loop_drains_them() {
+        let mut k = kernel();
+        k.request_launch("text-editor".into(), "notes.txt".into(), 0);
+        let pending = k.take_pending_launches();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].package_id, "text-editor");
+        assert_eq!(pending[0].args, "notes.txt");
+        assert!(k.take_pending_launches().is_empty());
+    }
+
+    #[test]
+    fn resizing_the_screen_resizes_fullscreen_windows_only() {
+        let mut k = kernel();
+        let shell = k.register_app(
+            "shell".into(),
+            manifest("shell", "[window]\nfullscreen = true"),
+            PathBuf::from("/s"),
+            String::new(),
+        );
+        let app = k.register_app("app".into(), manifest("app", ""), PathBuf::from("/a"), String::new());
+
+        let mut flags = WindowFlags::default();
+        flags.decorated = false;
+        let sw = k.compositor.create_window(shell, "s", 320, 200, flags, (320, 200));
+        let aw = k.compositor.create_window(app, "a", 100, 80, WindowFlags::default(), (320, 200));
+        k.app_mut(shell).unwrap().window = Some(sw);
+        k.app_mut(app).unwrap().window = Some(aw);
+
+        k.set_screen_size(640, 480);
+        assert_eq!(k.screen, (640, 480));
+        let s = k.compositor.get(sw).unwrap();
+        assert_eq!((s.width(), s.height()), (640, 480));
+        let a = k.compositor.get(aw).unwrap();
+        assert_eq!((a.width(), a.height()), (100, 80), "normal windows keep their size");
+    }
+}

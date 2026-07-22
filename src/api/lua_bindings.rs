@@ -1,0 +1,304 @@
+//! Lua binding: the `retros` global table (plans.md §3.8, §5.3).
+//!
+//! Every function here is a one-line adapter over the canonical implementation in
+//! `api/mod.rs`. If a function in this file contains logic, that logic is in the wrong
+//! place — it belongs on `Kernel`, where all three languages get it at once.
+
+use mlua::{Lua, Result as LuaResult, Table, Value};
+
+use crate::api::ApiError;
+use crate::runtime::{AppId, KernelRef};
+
+fn to_lua(e: ApiError) -> mlua::Error {
+    mlua::Error::RuntimeError(e.to_string())
+}
+
+/// Install the `retros` table into a freshly created Lua state.
+pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
+    let t = lua.create_table()?;
+
+    // Borrowing rule for every closure below: take the RefCell borrow, do the call, drop
+    // it before returning. Never hold one across another Lua call.
+    macro_rules! get {
+        ($name:literal, |$k:ident, $($arg:ident : $ty:ty),*| $body:expr) => {{
+            let kernel = kernel.clone();
+            t.set($name, lua.create_function(move |_, ($($arg,)*): ($($ty,)*)| {
+                let $k = kernel.borrow();
+                Ok($body)
+            })?)?;
+        }};
+    }
+    macro_rules! get_mut {
+        ($name:literal, |$k:ident, $($arg:ident : $ty:ty),*| $body:expr) => {{
+            let kernel = kernel.clone();
+            t.set($name, lua.create_function(move |_, ($($arg,)*): ($($ty,)*)| {
+                let mut $k = kernel.borrow_mut();
+                Ok($body)
+            })?)?;
+        }};
+    }
+
+    // ---- input
+    get!("key_down", |k, key: String| k.api_key_down(app, &key));
+    get!("key_pressed", |k, key: String| k.api_key_pressed(app, &key));
+    get!("key_released", |k, key: String| k.api_key_released(app, &key));
+    get!("text_input", |k, | k.api_text_input(app));
+    get!("mouse_pos", |k, | k.api_mouse_pos(app));
+    get!("mouse_button_down", |k, b: String| k.api_mouse_button_down(app, &b));
+    get!("mouse_button_pressed", |k, b: String| k.api_mouse_button_pressed(app, &b));
+    get!("mouse_button_released", |k, b: String| k.api_mouse_button_released(app, &b));
+    get!("mouse_wheel", |k, | k.api_mouse_wheel(app));
+
+    // ---- time
+    get!("now_unix", |k, | k.api_now_unix());
+    get!("now_iso8601", |k, | k.api_now_iso8601());
+    get!("uptime_ms", |k, | k.api_uptime_ms());
+    get!("frame_count", |k, | k.api_frame_count());
+    get!("delta_time", |k, | k.api_delta_time());
+    get_mut!("sleep_frames", |k, n: u64| k.api_sleep_frames(app, n));
+
+    // ---- random
+    get_mut!("rand_seed", |k, seed: u64| k.api_rand_seed(app, seed));
+    get_mut!("rand_int", |k, min: i64, max: i64| k.api_rand_int(app, min, max));
+    get_mut!("rand_float", |k, | k.api_rand_float(app));
+
+    // ---- display
+    get_mut!("clear", |k, color: u32| k.api_clear(app, color).map_err(to_lua)?);
+    get_mut!("draw_pixel", |k, x: i32, y: i32, color: u32| k
+        .api_draw_pixel(app, x, y, color)
+        .map_err(to_lua)?);
+    get_mut!("draw_line", |k, x0: i32, y0: i32, x1: i32, y1: i32, color: u32| k
+        .api_draw_line(app, x0, y0, x1, y1, color)
+        .map_err(to_lua)?);
+    get_mut!("draw_text", |k, x: i32, y: i32, text: String, color: u32| k
+        .api_draw_text(app, x, y, &text, color)
+        .map_err(to_lua)?);
+    get_mut!("draw_sprite", |k, x: i32, y: i32, sprite: u32| k
+        .api_draw_sprite(app, x, y, sprite)
+        .map_err(to_lua)?);
+    get_mut!("load_sprite", |k, path: String| k
+        .api_load_sprite(app, &path)
+        .map_err(to_lua)?);
+    get!("sprite_size", |k, sprite: u32| k.api_sprite_size(app, sprite).map_err(to_lua)?);
+    get!("text_size", |k, text: String| k.api_text_size(&text));
+    get!("screen_size", |k, | k.api_screen_size());
+    get!("window_size", |k, | k.api_window_size(app).map_err(to_lua)?);
+    get!("window_id", |k, | k.api_window_id(app));
+
+    {
+        // `filled` defaults to true, which is what almost every call site wants.
+        let kernel = kernel.clone();
+        t.set(
+            "draw_rect",
+            lua.create_function(
+                move |_, (x, y, w, h, color, filled): (i32, i32, i32, i32, u32, Option<bool>)| {
+                    kernel
+                        .borrow_mut()
+                        .api_draw_rect(app, x, y, w, h, color, filled.unwrap_or(true))
+                        .map_err(to_lua)
+                },
+            )?,
+        )?;
+    }
+
+    // ---- window
+    get_mut!("set_title", |k, title: String| k.api_set_title(app, &title).map_err(to_lua)?);
+    get_mut!("resize", |k, w: u32, h: u32| k.api_resize(app, w, h).map_err(to_lua)?);
+    get_mut!("request_focus", |k, | k.api_request_focus(app).map_err(to_lua)?);
+    get_mut!("close", |k, | k.api_close(app));
+
+    // ---- filesystem
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "fs_read",
+            lua.create_function(move |lua, path: String| {
+                let bytes = kernel.borrow().api_fs_read(app, &path).map_err(to_lua)?;
+                lua.create_string(&bytes)
+            })?,
+        )?;
+    }
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "fs_write",
+            lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
+                kernel
+                    .borrow()
+                    .api_fs_write(app, &path, &data.as_bytes())
+                    .map_err(to_lua)
+            })?,
+        )?;
+    }
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "fs_list",
+            lua.create_function(move |lua, dir: Option<String>| {
+                let entries = kernel
+                    .borrow()
+                    .api_fs_list(app, dir.as_deref().unwrap_or(""))
+                    .map_err(to_lua)?;
+                let out = lua.create_table()?;
+                for (i, e) in entries.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("name", e.name.clone())?;
+                    item.set("is_dir", e.is_dir)?;
+                    item.set("size", e.size)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    get!("fs_delete", |k, path: String| k.api_fs_delete(app, &path).map_err(to_lua)?);
+    get!("fs_exists", |k, path: String| k.api_fs_exists(app, &path));
+
+    // ---- memory
+    get!("mem_get", |k, key: String| k.api_mem_get(app, &key));
+    get_mut!("mem_set", |k, key: String, value: String| k
+        .api_mem_set(app, &key, &value)
+        .map_err(to_lua)?);
+    get!("mem_keys", |k, | k.api_mem_keys(app));
+    get!("mem_get_shared", |k, key: String| k.api_mem_get_shared(&key));
+    get_mut!("mem_set_shared", |k, key: String, value: String| k
+        .api_mem_set_shared(app, &key, &value)
+        .map_err(to_lua)?);
+    get!("mem_shared_keys", |k, | k.api_mem_shared_keys());
+
+    // ---- system
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "list_packages",
+            lua.create_function(move |lua, ()| {
+                let packages = kernel.borrow().api_list_packages();
+                let out = lua.create_table()?;
+                for (i, p) in packages.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("id", p.id.clone())?;
+                    item.set("name", p.name.clone())?;
+                    item.set("version", p.version.clone())?;
+                    item.set("kind", p.kind.clone())?;
+                    item.set("core", p.core)?;
+                    item.set("running", p.running)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "launch_package",
+            lua.create_function(move |_, (id, args): (String, Option<String>)| {
+                kernel
+                    .borrow_mut()
+                    .api_launch_package(app, &id, args.as_deref().unwrap_or(""))
+                    .map_err(to_lua)
+            })?,
+        )?;
+    }
+    {
+        // rospm takes a real argv, never a shell string, so there is nothing to quote.
+        let kernel = kernel.clone();
+        t.set(
+            "rospm",
+            lua.create_function(move |_, args: Vec<String>| {
+                kernel.borrow().api_rospm(app, &args).map_err(to_lua)
+            })?,
+        )?;
+    }
+    get!("args", |k, | k.api_args(app));
+    get!("package_id", |k, | k.api_package_id(app));
+    get_mut!("exit", |k, | k.api_exit());
+    get!("log", |k, message: String| k.api_log(app, &message));
+
+    // ---- window management (requires permissions.window_manager)
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "win_list",
+            lua.create_function(move |lua, ()| {
+                let windows = kernel.borrow().api_win_list(app).map_err(to_lua)?;
+                let out = lua.create_table()?;
+                for (i, w) in windows.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("id", w.id)?;
+                    item.set("x", w.x)?;
+                    item.set("y", w.y)?;
+                    item.set("w", w.w)?;
+                    item.set("h", w.h)?;
+                    item.set("focused", w.focused)?;
+                    item.set("visible", w.visible)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    get!("win_title", |k, id: u32| k.api_win_title(app, id).map_err(to_lua)?);
+    get!("win_package", |k, id: u32| k.api_win_package(app, id).map_err(to_lua)?);
+    get_mut!("win_move", |k, id: u32, x: i32, y: i32| k
+        .api_win_move(app, id, x, y)
+        .map_err(to_lua)?);
+    get_mut!("win_resize", |k, id: u32, w: u32, h: u32| k
+        .api_win_resize(app, id, w, h)
+        .map_err(to_lua)?);
+    get_mut!("win_raise", |k, id: u32| k.api_win_raise(app, id).map_err(to_lua)?);
+    get_mut!("win_lower", |k, id: u32| k.api_win_lower(app, id).map_err(to_lua)?);
+    get_mut!("win_focus", |k, id: u32| k.api_win_focus(app, id).map_err(to_lua)?);
+    get_mut!("win_set_visible", |k, id: u32, visible: bool| k
+        .api_win_set_visible(app, id, visible)
+        .map_err(to_lua)?);
+    get_mut!("win_close", |k, id: u32| k.api_win_close(app, id).map_err(to_lua)?);
+    get!("win_focused", |k, | k.api_win_focused(app).map_err(to_lua)?);
+    get!("win_at", |k, x: i32, y: i32| k.api_win_at(app, x, y).map_err(to_lua)?);
+    get!("chrome_metrics", |k, | k.api_chrome_metrics());
+
+    // ---- color helper, identical in all three SDKs
+    t.set(
+        "rgb",
+        lua.create_function(|_, (r, g, b): (u32, u32, u32)| {
+            Ok(0xFF00_0000 | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF))
+        })?,
+    )?;
+    t.set(
+        "rgba",
+        lua.create_function(|_, (r, g, b, a): (u32, u32, u32, u32)| {
+            Ok(((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF))
+        })?,
+    )?;
+
+    lua.globals().set("retros", t)?;
+    Ok(())
+}
+
+/// Call a global function if the app defined one. Returns `false` if it does not exist.
+pub fn call_optional_global(lua: &Lua, name: &str, args: impl mlua::IntoLuaMulti) -> LuaResult<bool> {
+    let globals = lua.globals();
+    match globals.get::<Value>(name)? {
+        Value::Function(f) => {
+            f.call::<()>(args)?;
+            Ok(true)
+        }
+        Value::Nil => Ok(false),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "global `{name}` must be a function, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Names the engine looks for in an app's global table.
+pub fn entry_points(lua: &Lua) -> LuaResult<Vec<String>> {
+    let globals: Table = lua.globals();
+    let mut found = Vec::new();
+    for name in ["init", "tick", "on_event"] {
+        if matches!(globals.get::<Value>(name)?, Value::Function(_)) {
+            found.push(name.to_owned());
+        }
+    }
+    Ok(found)
+}
