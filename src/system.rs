@@ -43,6 +43,23 @@ impl System {
         self.apps.len()
     }
 
+    /// Bring the desktop up: the boot package, then every autostarting service.
+    ///
+    /// Shared by the cold start and by `reboot`, so the two cannot drift -- a reboot that
+    /// came back subtly unlike a fresh boot would be worse than no reboot at all.
+    pub fn start_everything(&mut self) {
+        let boot_package = self.kernel.borrow().config.boot_package.clone();
+        if !boot_package.is_empty() {
+            if let Err(e) = self.launch(&boot_package, "") {
+                eprintln!("retros: could not launch the boot package {boot_package:?}: {e:#}");
+                eprintln!("retros: continuing with an empty desktop");
+            }
+        }
+        // Services come up after the shell, in dependency order, so anything declaring
+        // `after = ["desktop-interface"]` can already see the shell's published state.
+        self.start_services();
+    }
+
     /// Start every enabled service with `autostart`, in dependency order (`service.rs`).
     pub fn start_services(&mut self) {
         let (order, warnings) = {

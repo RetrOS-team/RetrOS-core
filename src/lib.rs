@@ -100,6 +100,15 @@ pub fn load_font(display: &DisplayConfig) -> Font {
 /// Integration tests use this to bring the whole system up headlessly, which is what
 /// makes it possible to assert on what apps actually drew.
 pub fn boot_system(root: &Path) -> Result<System> {
+    boot_system_with_screen(root, None)
+}
+
+/// The same, with the native framebuffer size supplied by the caller.
+///
+/// A reboot passes the size the host window already has: the window does not change when
+/// the system underneath it restarts, and a profile-less system would otherwise snap back
+/// to the size in `system.toml` rather than keeping the one the user resized to.
+pub fn boot_system_with_screen(root: &Path, native: Option<(u32, u32)>) -> Result<System> {
     let paths = Paths::from_root(root.to_path_buf());
     boot::bootstrap(&paths)?;
 
@@ -113,7 +122,7 @@ pub fn boot_system(root: &Path) -> Result<System> {
     let cursors = display::CursorTheme::load_named(&paths.ui, &theme.cursor_theme);
     let screen = match display.resolution {
         Resolution::Fixed { width, height } => (width, height),
-        Resolution::Native => (config.window_width, config.window_height),
+        Resolution::Native => native.unwrap_or((config.window_width, config.window_height)),
     };
 
     let kernel = Kernel::new(paths, config, theme, registry, display, font, cursors, screen);

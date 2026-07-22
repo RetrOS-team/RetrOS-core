@@ -103,17 +103,7 @@ fn main() -> Result<()> {
 /// system -- if the two paths were separate they would drift, and a reboot would come
 /// back subtly unlike a cold start.
 fn start_everything(system: &mut System) {
-    let boot_package = system.kernel.borrow().config.boot_package.clone();
-    if !boot_package.is_empty() {
-        if let Err(e) = system.launch(&boot_package, "") {
-            eprintln!("retros: could not launch the boot package {boot_package:?}: {e:#}");
-            eprintln!("retros: continuing with an empty desktop");
-        }
-    }
-
-    // Services come up after the shell, in dependency order, so anything declaring
-    // `after = ["desktop-interface"]` can already see the shell's published state.
-    system.start_services();
+    system.start_everything();
 
     // Developer aid: `RETROS_LAUNCH=console,file-manager cargo run` opens packages at
     // boot without clicking through the launcher.
@@ -258,31 +248,11 @@ impl RetrOsApp {
         println!("retros: rebooting");
         self.system.shutdown_all();
 
-        let paths = Paths::from_root(boot::locate_root());
-        if let Err(e) = boot::bootstrap(&paths) {
-            eprintln!("retros: reboot could not prepare {}: {e:#}", paths.user.display());
-            return;
-        }
-
-        let config = SystemConfig::load_or_default(&paths.system_toml());
-        let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
-        let registry = Registry::scan(&paths.packages, &paths.user_packages);
-        registry.report_problems();
-
-        let display = retros::resolve_display_config(&config, &registry, &paths);
-        let font = retros::load_font(&display);
-        let cursors = display::CursorTheme::load_named(&paths.ui, &theme.cursor_theme);
-        let screen = match display.resolution {
-            Resolution::Fixed { width, height } => (width, height),
-            Resolution::Native => (self.framebuffer.width(), self.framebuffer.height()),
-        };
-
-        let kernel =
-            Kernel::new(paths, config.clone(), theme, registry, display, font, cursors, screen);
-        match System::new(kernel) {
+        let native = (self.framebuffer.width(), self.framebuffer.height());
+        match retros::boot_system_with_screen(&boot::locate_root(), Some(native)) {
             Ok(system) => {
+                self.config = system.kernel.borrow().config.clone();
                 self.system = system;
-                self.config = config;
             }
             Err(e) => {
                 // The old system is already shut down, so there is nothing to fall back

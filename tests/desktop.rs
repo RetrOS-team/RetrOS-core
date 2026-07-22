@@ -262,3 +262,67 @@ fn closing_an_app_removes_its_window_and_data_stays_put() {
     // The sandbox directory survives: closing an app is not uninstalling it.
     assert!(install.root.join("user/data/console").is_dir());
 }
+
+#[test]
+fn a_reboot_brings_the_same_desktop_back_up() {
+    let install = Install::new("reboot");
+    let mut system = install.boot();
+    system.start_everything();
+    system.launch("console", "").expect("console should launch");
+    run_frames(&mut system, 4);
+
+    let before = system.app_count();
+    assert!(before >= 2, "the shell and the console should both be running");
+
+    // Exactly what main.rs does when `reboot()` is called: tear the old system down,
+    // build a new one from disk, and start it. The console is *not* relaunched, because a
+    // reboot restores the system's own furniture and nothing else.
+    system.shutdown_all();
+    let mut system = retros::boot_system_with_screen(&install.root, Some((640, 480)))
+        .expect("the system should boot again");
+    system.start_everything();
+    run_frames(&mut system, 4);
+
+    assert!(system.app_count() >= 1, "the shell should be running after a reboot");
+    let kernel = system.kernel.borrow();
+    assert!(
+        kernel.app_by_package("desktop-interface").is_some(),
+        "the shell should come back"
+    );
+    assert!(
+        kernel.app_by_package("console").is_none(),
+        "an app the user opened should not be resurrected by a reboot"
+    );
+    assert!(
+        !kernel.compositor.windows().is_empty(),
+        "the shell's window should exist again"
+    );
+}
+
+#[test]
+fn a_reboot_picks_up_a_changed_config() {
+    let install = Install::new("reboot-config");
+    let mut system = install.boot();
+    system.start_everything();
+    run_frames(&mut system, 2);
+    assert_eq!(system.kernel.borrow().config.target_fps, 60);
+
+    // Write the config the way the settings app does, then reboot into it. This is the
+    // whole reason reboot exists: settings that only apply at boot should not need the
+    // process restarted from a terminal.
+    {
+        let mut kernel = system.kernel.borrow_mut();
+        kernel.config.target_fps = 30;
+        let path = kernel.paths.system_toml();
+        let config = kernel.config.clone();
+        retros::config::write_toml(&path, &config).unwrap();
+    }
+    system.shutdown_all();
+
+    let system = retros::boot_system_with_screen(&install.root, Some((640, 480))).unwrap();
+    assert_eq!(
+        system.kernel.borrow().config.target_fps,
+        30,
+        "a reboot should read the config back off disk"
+    );
+}
