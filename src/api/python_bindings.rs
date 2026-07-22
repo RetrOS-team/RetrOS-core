@@ -683,6 +683,120 @@ mod retros_module {
             .map_err(|e| api_err(vm, e))
     }
 
+    // --------------------------------------------------------- clipboard --
+
+    #[pyfunction]
+    fn clipboard_get(vm: &VirtualMachine) -> PyResult<String> {
+        read(|k, _| k.api_clipboard_get()).ok_or_else(|| detached(vm))
+    }
+
+    #[pyfunction]
+    fn clipboard_set(text: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, _| k.api_clipboard_set(&text)).ok_or_else(|| detached(vm))
+    }
+
+    // --------------------------------------------------------- processes --
+
+    #[pyfunction]
+    fn list_apps(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let apps = read(|k, app| k.api_list_apps(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))?;
+        apps.into_iter()
+            .map(|a| {
+                let dict = vm.ctx.new_dict();
+                dict.set_item("id", vm.ctx.new_int(a.id).into(), vm)?;
+                dict.set_item("package", vm.ctx.new_str(a.package).into(), vm)?;
+                dict.set_item("name", vm.ctx.new_str(a.name).into(), vm)?;
+                dict.set_item("title", vm.ctx.new_str(a.title).into(), vm)?;
+                dict.set_item("language", vm.ctx.new_str(a.language).into(), vm)?;
+                dict.set_item("uptime_frames", vm.ctx.new_int(a.uptime_frames).into(), vm)?;
+                dict.set_item("ticks", vm.ctx.new_int(a.ticks).into(), vm)?;
+                dict.set_item("tick_ms", vm.ctx.new_float(a.tick_ms).into(), vm)?;
+                dict.set_item("tick_ms_peak", vm.ctx.new_float(a.tick_ms_peak).into(), vm)?;
+                dict.set_item("bytes", vm.ctx.new_int(a.bytes).into(), vm)?;
+                dict.set_item("window", vm.ctx.new_int(a.window).into(), vm)?;
+                dict.set_item("is_service", vm.ctx.new_bool(a.is_service).into(), vm)?;
+                Ok(dict.into())
+            })
+            .collect()
+    }
+
+    #[pyfunction]
+    fn kill_app(target: u32, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_kill_app(app, target))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    /// How many apps of that package were stopped.
+    #[pyfunction]
+    fn kill_package(package: String, vm: &VirtualMachine) -> PyResult<u32> {
+        write(|k, app| k.api_kill_package(app, &package))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    // ---------------------------------------------------------- services --
+
+    #[pyfunction]
+    fn service_list(vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+        let services = read(|k, app| k.api_service_list(app))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))?;
+        services
+            .into_iter()
+            .map(|s| {
+                let dict = vm.ctx.new_dict();
+                dict.set_item("package", vm.ctx.new_str(s.package).into(), vm)?;
+                dict.set_item("description", vm.ctx.new_str(s.description).into(), vm)?;
+                dict.set_item("state", vm.ctx.new_str(s.state).into(), vm)?;
+                dict.set_item("enabled", vm.ctx.new_bool(s.enabled).into(), vm)?;
+                dict.set_item("restart", vm.ctx.new_str(s.restart).into(), vm)?;
+                dict.set_item("restarts", vm.ctx.new_int(s.restarts).into(), vm)?;
+                dict.set_item("last_error", vm.ctx.new_str(s.last_error).into(), vm)?;
+                Ok(dict.into())
+            })
+            .collect()
+    }
+
+    #[pyfunction]
+    fn service_start(package: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_service_start(app, &package))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn service_stop(package: String, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_service_stop(app, &package))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    #[pyfunction]
+    fn service_enable(package: String, enabled: bool, vm: &VirtualMachine) -> PyResult<()> {
+        write(|k, app| k.api_service_enable(app, &package, enabled))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
+    // ----------------------------------------------------------- network --
+
+    /// `(status, body)`, so a caller can act on a 404 without parsing an error string.
+    #[pyfunction]
+    fn http_request(
+        method: String,
+        url: String,
+        body: rustpython_vm::function::OptionalArg<String>,
+        vm: &VirtualMachine,
+    ) -> PyResult<(u16, String)> {
+        let body = body.unwrap_or_default();
+        read(|k, app| k.api_http_request(app, &method, &url, &body))
+            .ok_or_else(|| detached(vm))?
+            .map_err(|e| api_err(vm, e))
+    }
+
     // ------------------------------------------- window management (§5) --
 
     #[pyfunction]

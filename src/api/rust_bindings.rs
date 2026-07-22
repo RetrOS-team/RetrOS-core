@@ -857,6 +857,175 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
         },
     )?;
 
+    // ------------------------------------------------------------ clipboard --
+
+    linker.func_wrap(
+        "retros",
+        "clipboard_get",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let text = k!(caller).borrow().api_clipboard_get();
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "clipboard_set",
+        |mut caller: Caller<'_, HostCtx>, ptr: i32, len: i32| {
+            let Some(text) = read_str(&mut caller, ptr, len) else { return };
+            k!(caller).borrow_mut().api_clipboard_set(&text);
+        },
+    )?;
+
+    // ------------------------------------------------------------ processes --
+
+    linker.func_wrap(
+        "retros",
+        "list_apps",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let app = caller.data().app;
+            let apps = match k!(caller).borrow().api_list_apps(app) {
+                Ok(a) => a,
+                Err(_) => return ERR,
+            };
+            let mut text = String::new();
+            for a in apps {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    a.id,
+                    a.package,
+                    a.name,
+                    a.title,
+                    a.language,
+                    a.uptime_frames,
+                    a.ticks,
+                    a.tick_ms,
+                    a.tick_ms_peak,
+                    a.bytes,
+                    a.window,
+                    a.is_service as u8
+                ));
+            }
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap("retros", "kill_app", |caller: Caller<'_, HostCtx>, target: i32| -> i32 {
+        let app = caller.data().app;
+        match caller.data().kernel.borrow_mut().api_kill_app(app, target.max(0) as u32) {
+            Ok(()) => 0,
+            Err(_) => ERR,
+        }
+    })?;
+    linker.func_wrap(
+        "retros",
+        "kill_package",
+        |mut caller: Caller<'_, HostCtx>, id: i32, id_len: i32| -> i32 {
+            let Some(id) = read_str(&mut caller, id, id_len) else { return ERR };
+            let app = caller.data().app;
+            // The count comes back as the return value, so `pkill` can say how many it hit
+            // without a second call to find out.
+            match k!(caller).borrow_mut().api_kill_package(app, &id) {
+                Ok(count) => count as i32,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+
+    // ------------------------------------------------------------- services --
+
+    linker.func_wrap(
+        "retros",
+        "service_list",
+        |mut caller: Caller<'_, HostCtx>, out: i32, cap: i32| -> i32 {
+            let app = caller.data().app;
+            let services = match k!(caller).borrow().api_service_list(app) {
+                Ok(s) => s,
+                Err(_) => return ERR,
+            };
+            let mut text = String::new();
+            for s in services {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    s.package,
+                    s.description,
+                    s.state,
+                    s.enabled as u8,
+                    s.restart,
+                    s.restarts,
+                    s.last_error
+                ));
+            }
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "service_start",
+        |mut caller: Caller<'_, HostCtx>, id: i32, id_len: i32| -> i32 {
+            let Some(id) = read_str(&mut caller, id, id_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_service_start(app, &id) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "service_stop",
+        |mut caller: Caller<'_, HostCtx>, id: i32, id_len: i32| -> i32 {
+            let Some(id) = read_str(&mut caller, id, id_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_service_stop(app, &id) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "retros",
+        "service_enable",
+        |mut caller: Caller<'_, HostCtx>, id: i32, id_len: i32, enabled: i32| -> i32 {
+            let Some(id) = read_str(&mut caller, id, id_len) else { return ERR };
+            let app = caller.data().app;
+            match k!(caller).borrow_mut().api_service_enable(app, &id, enabled != 0) {
+                Ok(()) => 0,
+                Err(_) => ERR,
+            }
+        },
+    )?;
+
+    // -------------------------------------------------------------- network --
+
+    linker.func_wrap(
+        "retros",
+        "http_request",
+        |mut caller: Caller<'_, HostCtx>,
+         method: i32,
+         method_len: i32,
+         url: i32,
+         url_len: i32,
+         body: i32,
+         body_len: i32,
+         out: i32,
+         cap: i32|
+         -> i32 {
+            let Some(method) = read_str(&mut caller, method, method_len) else { return ERR };
+            let Some(url) = read_str(&mut caller, url, url_len) else { return ERR };
+            let Some(body) = read_str(&mut caller, body, body_len) else { return ERR };
+            let app = caller.data().app;
+            let (status, response) =
+                match k!(caller).borrow().api_http_request(app, &method, &url, &body) {
+                    Ok(pair) => pair,
+                    Err(_) => return ERR,
+                };
+            // Same shape as `win_hit_test`: a wasm function returns one scalar, so the
+            // status and the body travel together as "<status>\t<body>" rather than
+            // forcing the app to re-issue the request to learn the other half.
+            let text = format!("{status}\t{response}");
+            write_out(&mut caller, out, cap, text.as_bytes())
+        },
+    )?;
+
     // ---------------------------------------------------- window management --
 
     linker.func_wrap(
