@@ -228,6 +228,9 @@ pub struct Manifest {
     pub display: Option<DisplaySection>,
     #[serde(default)]
     pub mixin: Option<MixinSection>,
+    /// The page this package contributes to the settings app. Empty means it has none.
+    #[serde(default)]
+    pub settings: crate::settings::SettingsSection,
 }
 
 impl Manifest {

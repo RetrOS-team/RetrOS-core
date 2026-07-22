@@ -221,13 +221,21 @@ impl System {
 
     /// Carry out the launches and closes queued during this frame's ticks.
     pub fn drain_pending(&mut self) {
-        let (launches, closes) = {
+        let (launches, closes, events) = {
             let mut kernel = self.kernel.borrow_mut();
-            (kernel.take_pending_launches(), kernel.take_pending_closes())
+            (
+                kernel.take_pending_launches(),
+                kernel.take_pending_closes(),
+                kernel.take_pending_events(),
+            )
         };
 
         for id in closes {
             self.stop(id);
+        }
+
+        for (target, event, arg) in events {
+            self.dispatch_event(target, &event, &arg);
         }
 
         for launch in launches {

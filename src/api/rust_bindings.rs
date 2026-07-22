@@ -475,7 +475,7 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             let args: Vec<String> =
                 joined.lines().filter(|a| !a.is_empty()).map(str::to_owned).collect();
             let app = caller.data().app;
-            let output = match k!(caller).borrow().api_rospm(app, &args) {
+            let output = match k!(caller).borrow_mut().api_rospm(app, &args) {
                 Ok(text) => text,
                 Err(_) => return ERR,
             };

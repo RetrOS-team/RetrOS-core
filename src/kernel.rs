@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::boot::Paths;
 use crate::config::{SystemConfig, ThemeConfig};
+use crate::desktop::DesktopEntries;
 use crate::display::window::WindowId;
 use crate::display::{Compositor, CursorTheme, DisplayConfig, Font};
 use crate::fs::Sandbox;
@@ -18,6 +19,7 @@ use crate::memory::MemoryStore;
 use crate::random::AppRandom;
 use crate::registry::Registry;
 use crate::runtime::{AppId, AppInfo};
+use crate::settings::SettingsStore;
 use crate::time::Clock;
 
 /// One deferred drawing operation against the composited screen.
@@ -49,6 +51,9 @@ pub struct Kernel {
     pub config: SystemConfig,
     pub theme: ThemeConfig,
     pub registry: Registry,
+    /// Start-menu entries, rescanned when packages change rather than every frame.
+    pub entries: DesktopEntries,
+    pub settings: SettingsStore,
     pub compositor: Compositor,
     pub input: InputState,
     pub clock: Clock,
@@ -72,6 +77,9 @@ pub struct Kernel {
     pending_launches: Vec<PendingLaunch>,
     /// Apps that asked to close, retired between frames like launches.
     pending_closes: Vec<AppId>,
+    /// Events queued for delivery between ticks, for the same reason launches are: an
+    /// app must never be re-entered while it is already on the stack.
+    pending_events: Vec<(AppId, String, String)>,
 }
 
 impl Kernel {
@@ -86,11 +94,15 @@ impl Kernel {
         screen: (u32, u32),
     ) -> Self {
         let compositor = Compositor::new(theme.chrome());
+        let entries = DesktopEntries::scan(&paths.user_applications(), &registry);
+        let settings = SettingsStore::new(&paths.user_config);
         let mut kernel = Self {
             paths,
             config,
             theme,
             registry,
+            entries,
+            settings,
             compositor,
             input: InputState::new(),
             clock: Clock::new(),
@@ -106,6 +118,7 @@ impl Kernel {
             next_app_id: 1,
             pending_launches: Vec::new(),
             pending_closes: Vec::new(),
+            pending_events: Vec::new(),
         };
         kernel.publish_theme();
         kernel.compositor.set_screen(screen.0, screen.1);
@@ -114,6 +127,21 @@ impl Kernel {
 
     /// Push the theme into shared memory so `desktop-interface` can read it without a
     /// filesystem permission (plans.md §3.6, §4.3).
+    /// Queue an event for one app, delivered by the frame loop between ticks.
+    pub fn post_event(&mut self, target: AppId, event: &str, arg: &str) {
+        self.pending_events.push((target, event.to_owned(), arg.to_owned()));
+    }
+
+    pub fn take_pending_events(&mut self) -> Vec<(AppId, String, String)> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Re-read `.desktop` files. Called after a package is installed or removed, since
+    /// nothing else can change what the menu should contain.
+    pub fn rescan_entries(&mut self) {
+        self.entries = DesktopEntries::scan(&self.paths.user_applications(), &self.registry);
+    }
+
     pub fn publish_theme(&mut self) {
         for (key, value) in self.theme.as_shared_entries() {
             self.memory.set_shared(&format!("theme.{key}"), &value);

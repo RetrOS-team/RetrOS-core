@@ -101,11 +101,49 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
         )?;
     }
 
+    // ---- direct to screen (requires permissions.direct_screen)
+    get_mut!("screen_pixel", |k, x: i32, y: i32, color: u32| k
+        .api_screen_pixel(app, x, y, color)
+        .map_err(to_lua)?);
+    get_mut!("screen_line", |k, x0: i32, y0: i32, x1: i32, y1: i32, color: u32| k
+        .api_screen_line(app, x0, y0, x1, y1, color)
+        .map_err(to_lua)?);
+    get_mut!("screen_text", |k, x: i32, y: i32, text: String, color: u32| k
+        .api_screen_text(app, x, y, &text, color)
+        .map_err(to_lua)?);
+    get_mut!("screen_sprite", |k, sprite: u32, x: i32, y: i32| k
+        .api_screen_sprite(app, sprite, x, y)
+        .map_err(to_lua)?);
+    {
+        // Same `filled` default as draw_rect, for the same reason.
+        let kernel = kernel.clone();
+        t.set(
+            "screen_rect",
+            lua.create_function(
+                move |_, (x, y, w, h, color, filled): (i32, i32, i32, i32, u32, Option<bool>)| {
+                    kernel
+                        .borrow_mut()
+                        .api_screen_rect(app, x, y, w, h, color, filled.unwrap_or(true))
+                        .map_err(to_lua)
+                },
+            )?,
+        )?;
+    }
+
     // ---- window
     get_mut!("set_title", |k, title: String| k.api_set_title(app, &title).map_err(to_lua)?);
     get_mut!("resize", |k, w: u32, h: u32| k.api_resize(app, w, h).map_err(to_lua)?);
     get_mut!("request_focus", |k, | k.api_request_focus(app).map_err(to_lua)?);
     get_mut!("close", |k, | k.api_close(app));
+    get_mut!("move_window", |k, x: i32, y: i32| k.api_move(app, x, y).map_err(to_lua)?);
+    get_mut!("set_window_state", |k, state: String| k
+        .api_set_window_state(app, &state)
+        .map_err(to_lua)?);
+    get!("window_state", |k, | k.api_window_state(app).map_err(to_lua)?);
+    get_mut!("minimize", |k, | k.api_set_window_state(app, "minimized").map_err(to_lua)?);
+    get_mut!("maximize", |k, | k.api_set_window_state(app, "maximized").map_err(to_lua)?);
+    get_mut!("restore", |k, | k.api_set_window_state(app, "normal").map_err(to_lua)?);
+    get!("work_area", |k, | k.api_work_area());
 
     // ---- filesystem
     {
@@ -153,6 +191,35 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
     }
     get!("fs_delete", |k, path: String| k.api_fs_delete(app, &path).map_err(to_lua)?);
     get!("fs_exists", |k, path: String| k.api_fs_exists(app, &path));
+    get!("fs_mkdir", |k, path: String| k.api_fs_mkdir(app, &path).map_err(to_lua)?);
+    get!("fs_rename", |k, from: String, to: String| k
+        .api_fs_rename(app, &from, &to)
+        .map_err(to_lua)?);
+    get!("fs_copy", |k, from: String, to: String| k
+        .api_fs_copy(app, &from, &to)
+        .map_err(to_lua)?);
+    {
+        // Returns nil rather than erroring when the path is not there: "does it exist,
+        // and if so what is it" is one question and should take one call.
+        let kernel = kernel.clone();
+        t.set(
+            "fs_stat",
+            lua.create_function(move |lua, path: String| {
+                let found = kernel.borrow().api_fs_stat(app, &path).map_err(to_lua)?;
+                match found {
+                    Some(e) => {
+                        let item = lua.create_table()?;
+                        item.set("name", e.name)?;
+                        item.set("is_dir", e.is_dir)?;
+                        item.set("size", e.size)?;
+                        item.set("modified", e.modified)?;
+                        Ok(Value::Table(item))
+                    }
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
 
     // ---- memory
     get!("mem_get", |k, key: String| k.api_mem_get(app, &key));
@@ -206,7 +273,7 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
         t.set(
             "rospm",
             lua.create_function(move |_, args: Vec<String>| {
-                kernel.borrow().api_rospm(app, &args).map_err(to_lua)
+                kernel.borrow_mut().api_rospm(app, &args).map_err(to_lua)
             })?,
         )?;
     }
@@ -214,6 +281,92 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
     get!("package_id", |k, | k.api_package_id(app));
     get_mut!("exit", |k, | k.api_exit());
     get!("log", |k, message: String| k.api_log(app, &message));
+
+    // ---- settings
+    get_mut!("setting", |k, key: String| k.api_setting(app, &key).map_err(to_lua)?);
+    get_mut!("setting_set", |k, key: String, value: String| k
+        .api_setting_set(app, &key, &value)
+        .map_err(to_lua)?);
+    get_mut!("settings_get", |k, pkg: String, key: String| k
+        .api_settings_get(&pkg, &key)
+        .map_err(to_lua)?);
+    get_mut!("settings_set", |k, pkg: String, key: String, value: String| k
+        .api_settings_set(app, &pkg, &key, &value)
+        .map_err(to_lua)?);
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "settings_pages",
+            lua.create_function(move |lua, ()| {
+                let pages = kernel.borrow().api_settings_pages();
+                let out = lua.create_table()?;
+                for (i, p) in pages.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("package", p.package.clone())?;
+                    item.set("title", p.title.clone())?;
+                    item.set("category", p.category.clone())?;
+                    item.set("parent", p.parent.clone())?;
+                    item.set("option_count", p.option_count)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "settings_options",
+            lua.create_function(move |lua, pkg: String| {
+                let options = kernel.borrow_mut().api_settings_options(&pkg).map_err(to_lua)?;
+                let out = lua.create_table()?;
+                for (i, o) in options.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("key", o.key.clone())?;
+                    item.set("label", o.label.clone())?;
+                    item.set("type", o.kind)?;
+                    item.set("value", o.value.clone())?;
+                    item.set("default", o.default.clone())?;
+                    item.set("help", o.help.clone())?;
+                    item.set("min", o.min)?;
+                    item.set("max", o.max)?;
+                    let choices = lua.create_table()?;
+                    for (j, c) in o.choices.iter().enumerate() {
+                        choices.set(j + 1, c.clone())?;
+                    }
+                    item.set("choices", choices)?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+
+    // ---- start menu
+    {
+        let kernel = kernel.clone();
+        t.set(
+            "menu_entries",
+            lua.create_function(move |lua, ()| {
+                let entries = kernel.borrow().api_menu_entries();
+                let out = lua.create_table()?;
+                for (i, e) in entries.iter().enumerate() {
+                    let item = lua.create_table()?;
+                    item.set("id", e.id.clone())?;
+                    item.set("name", e.name.clone())?;
+                    item.set("comment", e.comment.clone())?;
+                    item.set("package", e.package.clone())?;
+                    item.set("args", e.args.clone())?;
+                    item.set("icon", e.icon.clone())?;
+                    item.set("category", e.category.clone())?;
+                    item.set("subcategory", e.subcategory.clone())?;
+                    out.set(i + 1, item)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    get_mut!("launch_entry", |k, id: String| k.api_launch_entry(app, &id).map_err(to_lua)?);
 
     // ---- window management (requires permissions.window_manager)
     {
@@ -232,6 +385,10 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
                     item.set("h", w.h)?;
                     item.set("focused", w.focused)?;
                     item.set("visible", w.visible)?;
+                    item.set("state", w.state)?;
+                    item.set("minimizable", w.minimizable)?;
+                    item.set("maximizable", w.maximizable)?;
+                    item.set("always_on_top", w.always_on_top)?;
                     out.set(i + 1, item)?;
                 }
                 Ok(out)
@@ -255,6 +412,15 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
     get_mut!("win_close", |k, id: u32| k.api_win_close(app, id).map_err(to_lua)?);
     get!("win_focused", |k, | k.api_win_focused(app).map_err(to_lua)?);
     get!("win_at", |k, x: i32, y: i32| k.api_win_at(app, x, y).map_err(to_lua)?);
+    get_mut!("win_set_state", |k, id: u32, state: String| k
+        .api_win_set_state(app, id, &state)
+        .map_err(to_lua)?);
+    get!("win_state", |k, id: u32| k.api_win_state(app, id).map_err(to_lua)?);
+    get!("win_hit_test", |k, x: i32, y: i32| k.api_win_hit_test(app, x, y).map_err(to_lua)?);
+    get_mut!("win_set_work_area", |k, x: i32, y: i32, w: u32, h: u32| k
+        .api_win_set_work_area(app, x, y, w, h)
+        .map_err(to_lua)?);
+    get_mut!("set_cursor", |k, name: String| k.api_set_cursor(app, &name).map_err(to_lua)?);
     get!("chrome_metrics", |k, | k.api_chrome_metrics());
 
     // ---- color helper, identical in all three SDKs

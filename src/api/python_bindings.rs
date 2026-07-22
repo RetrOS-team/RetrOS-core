@@ -432,7 +432,7 @@ mod retros_module {
 
     #[pyfunction]
     fn rospm(args: Vec<String>, vm: &VirtualMachine) -> PyResult<String> {
-        read(|k, app| k.api_rospm(app, &args))
+        write(|k, app| k.api_rospm(app, &args))
             .ok_or_else(|| detached(vm))?
             .map_err(|e| api_err(vm, e))
     }

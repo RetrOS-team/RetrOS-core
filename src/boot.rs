@@ -39,6 +39,11 @@ impl Paths {
         }
     }
 
+    /// Where user-authored `.desktop` menu entries live.
+    pub fn user_applications(&self) -> PathBuf {
+        self.user.join("applications")
+    }
+
     pub fn system_toml(&self) -> PathBuf {
         self.user_config.join("system.toml")
     }
@@ -115,9 +120,19 @@ pub fn bootstrap(paths: &Paths) -> Result<Bootstrap> {
         &paths.user_data,
         &paths.user_packages,
         &paths.shared_data(),
+        &paths.user_applications(),
     ] {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating {}", dir.display()))?;
+    }
+
+    // A home directory with nowhere to put anything is not a usable filesystem. These
+    // are created empty and never recreated once the user deletes one.
+    if first_run {
+        for folder in ["Documents", "Pictures", "Downloads", "Desktop"] {
+            std::fs::create_dir_all(paths.shared_data().join(folder))
+                .with_context(|| format!("creating the {folder} folder"))?;
+        }
     }
 
     copy_defaults(&paths.configs_default, &paths.user_config)?;
@@ -211,6 +226,8 @@ mod tests {
         assert!(paths.user_data.is_dir());
         assert!(paths.user_packages.is_dir());
         assert!(paths.shared_data().is_dir());
+        assert!(paths.user_applications().is_dir());
+        assert!(paths.shared_data().join("Documents").is_dir());
         assert!(paths.system_toml().is_file());
         assert!(paths.theme_toml().is_file());
         assert!(paths.rosur_sources_toml().is_file());

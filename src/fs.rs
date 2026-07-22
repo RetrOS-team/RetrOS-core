@@ -38,6 +38,9 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Last modification, seconds since the Unix epoch. Zero when the platform will not
+    /// say -- a file manager sorting by date should show "unknown", not refuse to list.
+    pub modified: u64,
 }
 
 /// One app's view of the filesystem.
@@ -157,6 +160,50 @@ impl Sandbox {
         self.resolve(rel).map(|p| p.exists()).unwrap_or(false)
     }
 
+    /// Create a directory, and every missing parent.
+    pub fn mkdir(&self, rel: &str) -> FsResult<()> {
+        fs::create_dir_all(self.resolve(rel)?).map_err(io)
+    }
+
+    /// Move or rename. Both sides are resolved, so this can never be used to drag a file
+    /// out of the sandbox -- or to pull one in.
+    pub fn rename(&self, from: &str, to: &str) -> FsResult<()> {
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        fs::rename(from, to).map_err(io)
+    }
+
+    /// Copy a file, or a directory and everything under it.
+    pub fn copy(&self, from: &str, to: &str) -> FsResult<()> {
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        copy_tree(&from, &to)
+    }
+
+    /// Metadata for one entry, or `None` when it does not exist.
+    ///
+    /// `name` is the final component, so a file manager can display the result of a
+    /// `stat` without re-parsing the path it passed in.
+    pub fn stat(&self, rel: &str) -> FsResult<Option<Entry>> {
+        let path = self.resolve(rel)?;
+        let Ok(meta) = fs::metadata(&path) else {
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            modified: modified_secs(&meta),
+        }))
+    }
+
     /// List a directory. Entries are sorted directories-first then by name, so every app
     /// and every language sees the same order.
     pub fn list(&self, rel: &str) -> FsResult<Vec<Entry>> {
@@ -175,6 +222,7 @@ impl Sandbox {
                 name: item.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.is_dir(),
                 size: meta.len(),
+                modified: modified_secs(&meta),
             });
         }
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -184,6 +232,30 @@ impl Sandbox {
 
 fn io(e: std::io::Error) -> FsError {
     FsError::Io(e.to_string())
+}
+
+fn modified_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Recursive copy. `fs::copy` handles files; directories need walking, and there is no
+/// standard-library helper for it.
+fn copy_tree(from: &Path, to: &Path) -> FsResult<()> {
+    let meta = fs::metadata(from).map_err(io)?;
+    if !meta.is_dir() {
+        fs::copy(from, to).map_err(io)?;
+        return Ok(());
+    }
+    fs::create_dir_all(to).map_err(io)?;
+    for item in fs::read_dir(from).map_err(io)? {
+        let item = item.map_err(io)?;
+        copy_tree(&item.path(), &to.join(item.file_name()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -57,6 +57,45 @@ pub struct PackageInfo {
     pub running: bool,
 }
 
+/// A settings page contributed by one package.
+#[derive(Debug, Clone)]
+pub struct SettingsPage {
+    pub package: String,
+    pub title: String,
+    /// Menu heading, or empty when `parent` places it instead.
+    pub category: String,
+    /// Package id this page nests under, or empty.
+    pub parent: String,
+    pub option_count: usize,
+}
+
+/// One control on a settings page.
+#[derive(Debug, Clone)]
+pub struct SettingsOption {
+    pub key: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub value: String,
+    pub default: String,
+    pub choices: Vec<String>,
+    pub help: String,
+    pub min: i64,
+    pub max: i64,
+}
+
+/// A start-menu entry, from a `.desktop` file.
+#[derive(Debug, Clone)]
+pub struct MenuEntry {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub package: String,
+    pub args: String,
+    pub icon: String,
+    pub category: String,
+    pub subcategory: String,
+}
+
 /// A window as seen through the window-management API.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowInfo {
@@ -488,6 +527,29 @@ impl Kernel {
         Ok(info.sandbox.delete(path)?)
     }
 
+    pub fn api_fs_mkdir(&self, app: AppId, path: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.mkdir(path)?)
+    }
+
+    /// Move or rename inside the sandbox. Both ends are resolved, so this can neither
+    /// push a file out of the sandbox nor pull one in.
+    pub fn api_fs_rename(&self, app: AppId, from: &str, to: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.rename(from, to)?)
+    }
+
+    pub fn api_fs_copy(&self, app: AppId, from: &str, to: &str) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.copy(from, to)?)
+    }
+
+    /// Metadata for one path, or `None` when nothing is there.
+    pub fn api_fs_stat(&self, app: AppId, path: &str) -> ApiResult<Option<Entry>> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        Ok(info.sandbox.stat(path)?)
+    }
+
     pub fn api_fs_exists(&self, app: AppId, path: &str) -> bool {
         self.app(app).is_some_and(|info| info.sandbox.exists(path))
     }
@@ -596,7 +658,7 @@ impl Kernel {
     ///
     /// It is still a genuine privilege escalation — `rospm` installs software — so it is
     /// listed alongside the other sensitive permissions in `rospm`'s install prompt.
-    pub fn api_rospm(&self, app: AppId, args: &[String]) -> ApiResult<String> {
+    pub fn api_rospm(&mut self, app: AppId, args: &[String]) -> ApiResult<String> {
         let info = self.app(app).ok_or(ApiError::NoWindow)?;
         if !info.manifest.permissions.package_manager {
             return Err(ApiError::PermissionDenied("package_manager"));
@@ -625,6 +687,12 @@ impl Kernel {
         if !errors.trim().is_empty() {
             text.push_str(&errors);
         }
+
+        // rospm may have added or removed a package, so what the launcher and the
+        // settings app can see has changed. Nothing else in the process would notice.
+        self.registry = crate::registry::Registry::scan(&self.paths.packages, &self.paths.user_packages);
+        self.rescan_entries();
+
         Ok(text)
     }
 
@@ -637,6 +705,140 @@ impl Kernel {
     pub fn api_log(&self, app: AppId, message: &str) {
         let id = self.app(app).map(|i| i.package_id.as_str()).unwrap_or("?");
         eprintln!("[{id}] {message}");
+    }
+
+    // ------------------------------------------------------------- settings --
+    //
+    // Not in plans.md; see settings.rs for why packages declare a schema rather than
+    // drawing their own page. A package always reads and writes its *own* settings; the
+    // settings app needs `settings_write` to touch anyone else's.
+
+    fn schema_of(&self, package_id: &str) -> ApiResult<&crate::settings::SettingsSection> {
+        self.registry
+            .get(package_id)
+            .map(|p| &p.manifest.settings)
+            .ok_or_else(|| ApiError::NoSuchPackage(package_id.to_owned()))
+    }
+
+    /// One of this package's own settings.
+    pub fn api_setting(&mut self, app: AppId, key: &str) -> ApiResult<String> {
+        let id = self.api_package_id(app);
+        let schema = self.schema_of(&id)?.clone();
+        Ok(self.settings.get(&id, &schema, key))
+    }
+
+    pub fn api_setting_set(&mut self, app: AppId, key: &str, value: &str) -> ApiResult<String> {
+        let id = self.api_package_id(app);
+        self.write_setting(&id, key, value)
+    }
+
+    /// Every page the settings app should render, in menu order.
+    pub fn api_settings_pages(&self) -> Vec<SettingsPage> {
+        let mut pages: Vec<SettingsPage> = self
+            .registry
+            .iter()
+            .filter(|p| !p.manifest.settings.is_empty())
+            .map(|p| {
+                let s = &p.manifest.settings;
+                SettingsPage {
+                    package: p.manifest.id().to_owned(),
+                    title: if s.title.is_empty() {
+                        p.manifest.display_name().to_owned()
+                    } else {
+                        s.title.clone()
+                    },
+                    category: s.category.clone(),
+                    parent: s.parent.clone(),
+                    option_count: s.options.len(),
+                }
+            })
+            .collect();
+        pages.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.title.cmp(&b.title)));
+        pages
+    }
+
+    /// One page's controls, each carrying its current value.
+    pub fn api_settings_options(&mut self, package_id: &str) -> ApiResult<Vec<SettingsOption>> {
+        let schema = self.schema_of(package_id)?.clone();
+        let values = self.settings.all(package_id, &schema);
+        Ok(schema
+            .options
+            .iter()
+            .map(|o| SettingsOption {
+                key: o.key.clone(),
+                label: o.label().to_owned(),
+                kind: o.kind.as_str(),
+                value: values.get(&o.key).cloned().unwrap_or_else(|| o.default.clone()),
+                default: o.default.clone(),
+                choices: o.choices.clone(),
+                help: o.help.clone(),
+                min: o.min.unwrap_or(i64::MIN),
+                max: o.max.unwrap_or(i64::MAX),
+            })
+            .collect())
+    }
+
+    pub fn api_settings_get(&mut self, package_id: &str, key: &str) -> ApiResult<String> {
+        let schema = self.schema_of(package_id)?.clone();
+        Ok(self.settings.get(package_id, &schema, key))
+    }
+
+    /// Change another package's setting. Requires `settings_write`.
+    pub fn api_settings_set(
+        &mut self,
+        app: AppId,
+        package_id: &str,
+        key: &str,
+        value: &str,
+    ) -> ApiResult<String> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        // Writing your own settings never needs the permission.
+        if info.package_id != package_id && !info.manifest.permissions.settings_write {
+            return Err(ApiError::PermissionDenied("settings_write"));
+        }
+        self.write_setting(package_id, key, value)
+    }
+
+    /// Store a value and tell the owning package, if it is running, that it changed.
+    /// Without the notification a live setting would only take effect on next launch.
+    fn write_setting(&mut self, package_id: &str, key: &str, value: &str) -> ApiResult<String> {
+        let schema = self.schema_of(package_id)?.clone();
+        let stored = self
+            .settings
+            .set(package_id, &schema, key, value)
+            .map_err(|e| ApiError::Invalid(format!("{e:#}")))?;
+
+        if let Some(target) = self.app_by_package(package_id).map(|a| a.id) {
+            self.post_event(target, "setting", &format!("{key}\t{stored}"));
+        }
+        Ok(stored)
+    }
+
+    // ----------------------------------------------------------- menu entries --
+
+    pub fn api_menu_entries(&self) -> Vec<MenuEntry> {
+        self.entries
+            .visible()
+            .map(|e| MenuEntry {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                comment: e.comment.clone(),
+                package: e.package.clone(),
+                args: e.args.clone(),
+                icon: e.icon.clone(),
+                category: e.category().to_owned(),
+                subcategory: e.subcategory().unwrap_or_default().to_owned(),
+            })
+            .collect()
+    }
+
+    /// Launch what a menu entry points at, arguments included.
+    pub fn api_launch_entry(&mut self, app: AppId, entry_id: &str) -> ApiResult<()> {
+        let Some(entry) = self.entries.get(entry_id) else {
+            return Err(ApiError::Invalid(format!("no menu entry called {entry_id:?}")));
+        };
+        let (package, args) = (entry.package.clone(), entry.args.clone());
+        self.api_launch_package(app, &package, &args)
     }
 
     // ---------------------------------------------------- window management --

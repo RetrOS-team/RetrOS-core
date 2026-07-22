@@ -10,6 +10,7 @@
 pub mod api;
 pub mod boot;
 pub mod config;
+pub mod desktop;
 pub mod display;
 pub mod fs;
 pub mod input;
@@ -20,6 +21,7 @@ pub mod memory;
 pub mod mixin;
 pub mod random;
 pub mod registry;
+pub mod settings;
 pub mod runtime;
 pub mod system;
 pub mod time;
