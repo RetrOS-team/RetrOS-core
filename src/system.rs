@@ -182,6 +182,9 @@ impl System {
 
         match result {
             Ok(instance) => {
+                // `init` is allowed to draw, and may have used a layer; flush before
+                // anyone else can look at the window.
+                self.kernel.borrow_mut().flush_layers(app_id);
                 self.apps.push(LoadedApp { id: app_id, instance });
                 Ok(app_id)
             }
@@ -285,6 +288,8 @@ impl System {
             AppInstance::Never(never) => match *never {},
         };
         self.apps.push(app);
+        // An event handler may draw too, for the same reason and with the same rule.
+        self.kernel.borrow_mut().flush_layers(id);
         if let Err(e) = result {
             eprintln!("retros: error delivering {event:?}: {e:#}");
         }
