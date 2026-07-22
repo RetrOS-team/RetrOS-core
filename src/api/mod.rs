@@ -17,11 +17,11 @@ pub mod rust_bindings;
 
 use thiserror::Error;
 
-use crate::display::window::WindowId;
-use crate::display::{draw_cursor, FrameBuffer};
+use crate::display::window::{Rect, WindowId, WindowState};
+use crate::display::FrameBuffer;
 use crate::fs::{Entry, FsError};
 use crate::input::Button;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, ScreenCmd};
 use crate::runtime::{AppId, SpriteId};
 
 #[derive(Debug, Error)]
@@ -67,6 +67,11 @@ pub struct WindowInfo {
     pub h: u32,
     pub focused: bool,
     pub visible: bool,
+    /// `"normal"`, `"minimized"` or `"maximized"`.
+    pub state: &'static str,
+    pub minimizable: bool,
+    pub maximizable: bool,
+    pub always_on_top: bool,
 }
 
 impl Kernel {
@@ -344,6 +349,123 @@ impl Kernel {
         self.request_close(app);
     }
 
+    /// Move this app's own window. Needs no permission: it is the app's window.
+    pub fn api_move(&mut self, app: AppId, x: i32, y: i32) -> ApiResult<()> {
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        let window = self.compositor.get_mut(window_id).ok_or(ApiError::NoWindow)?;
+        window.x = x;
+        window.y = y;
+        Ok(())
+    }
+
+    /// Minimize, maximize or restore this app's own window.
+    ///
+    /// Apps get this for free because they can already resize themselves; the shell
+    /// needs the `window_manager` version to do it to *someone else's* window.
+    pub fn api_set_window_state(&mut self, app: AppId, state: &str) -> ApiResult<()> {
+        let want = WindowState::parse(state)
+            .ok_or_else(|| ApiError::Invalid(format!("unknown window state {state:?}")))?;
+        let window_id = self.window_of(app).ok_or(ApiError::NoWindow)?;
+        if self.compositor.set_state(window_id, want) {
+            Ok(())
+        } else {
+            Err(ApiError::Invalid(format!("this window cannot be {}", want.as_str())))
+        }
+    }
+
+    pub fn api_window_state(&self, app: AppId) -> ApiResult<&'static str> {
+        let window = self
+            .window_of(app)
+            .and_then(|w| self.compositor.get(w))
+            .ok_or(ApiError::NoWindow)?;
+        Ok(window.state.as_str())
+    }
+
+    /// The area free of panels, in screen coordinates. Readable by anyone: an app that
+    /// wants to place itself sensibly should not need a privileged permission to do it.
+    pub fn api_work_area(&self) -> (i32, i32, u32, u32) {
+        let r = self.compositor.work_area();
+        (r.x, r.y, r.w, r.h)
+    }
+
+    // ------------------------------------------------------- direct to screen --
+    //
+    // Not in plans.md §5. Some packages -- a wallpaper, an on-screen display, a window
+    // manager drawing a drag outline -- need to paint outside any window. Doing it from
+    // inside a tick is impossible (the compositor has not run yet), so these calls
+    // record commands that the frame loop replays after compositing.
+
+    fn require_screen(&self, app: AppId) -> ApiResult<()> {
+        let info = self.app(app).ok_or(ApiError::NoWindow)?;
+        if info.manifest.permissions.direct_screen {
+            Ok(())
+        } else {
+            Err(ApiError::PermissionDenied("direct_screen"))
+        }
+    }
+
+    /// How many commands one frame may record. A runaway loop should slow the machine
+    /// down, not exhaust its memory.
+    const MAX_SCREEN_CMDS: usize = 100_000;
+
+    fn record(&mut self, app: AppId, cmd: ScreenCmd) -> ApiResult<()> {
+        self.require_screen(app)?;
+        if self.screen_cmds.len() < Self::MAX_SCREEN_CMDS {
+            self.screen_cmds.push(cmd);
+        }
+        Ok(())
+    }
+
+    pub fn api_screen_pixel(&mut self, app: AppId, x: i32, y: i32, color: u32) -> ApiResult<()> {
+        self.record(app, ScreenCmd::Pixel { x, y, color })
+    }
+
+    pub fn api_screen_rect(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        filled: bool,
+    ) -> ApiResult<()> {
+        self.record(app, ScreenCmd::Rect { x, y, w, h, color, filled })
+    }
+
+    pub fn api_screen_line(
+        &mut self,
+        app: AppId,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+    ) -> ApiResult<()> {
+        self.record(app, ScreenCmd::Line { x0, y0, x1, y1, color })
+    }
+
+    pub fn api_screen_text(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: u32,
+    ) -> ApiResult<()> {
+        self.record(app, ScreenCmd::Text { x, y, text: text.to_owned(), color })
+    }
+
+    pub fn api_screen_sprite(
+        &mut self,
+        app: AppId,
+        sprite: SpriteId,
+        x: i32,
+        y: i32,
+    ) -> ApiResult<()> {
+        self.record(app, ScreenCmd::Sprite { owner: app, sprite, x, y })
+    }
+
     // ------------------------------------------------------------------- fs --
 
     pub fn api_fs_read(&self, app: AppId, path: &str) -> ApiResult<Vec<u8>> {
@@ -547,6 +669,10 @@ impl Kernel {
                 h: w.height(),
                 focused: focused == Some(w.id),
                 visible: w.flags.visible,
+                state: w.state.as_str(),
+                minimizable: w.flags.minimizable,
+                maximizable: w.flags.maximizable,
+                always_on_top: w.flags.always_on_top,
             })
             .collect())
     }
@@ -644,6 +770,78 @@ impl Kernel {
         Ok(self.compositor.window_at_excluding(x, y, Some(app)).unwrap_or(0))
     }
 
+    /// Minimize, maximize or restore someone else's window.
+    pub fn api_win_set_state(
+        &mut self,
+        app: AppId,
+        window: WindowId,
+        state: &str,
+    ) -> ApiResult<()> {
+        self.require_wm(app)?;
+        let want = WindowState::parse(state)
+            .ok_or_else(|| ApiError::Invalid(format!("unknown window state {state:?}")))?;
+        if self.compositor.get(window).is_none() {
+            return Err(ApiError::NoSuchWindow(window));
+        }
+        if self.compositor.set_state(window, want) {
+            Ok(())
+        } else {
+            Err(ApiError::Invalid(format!("window {window} cannot be {}", want.as_str())))
+        }
+    }
+
+    pub fn api_win_state(&self, app: AppId, window: WindowId) -> ApiResult<&'static str> {
+        self.require_wm(app)?;
+        Ok(self
+            .compositor
+            .get(window)
+            .ok_or(ApiError::NoSuchWindow(window))?
+            .state
+            .as_str())
+    }
+
+    /// Hit-test the screen and say *which part* of the window was hit.
+    ///
+    /// Returns `(0, "")` when nothing is under the point. The shell needs the zone as
+    /// well as the id: only the compositor knows where the theme puts the buttons and
+    /// how wide the resize edges are, so re-deriving it shell-side would drift.
+    pub fn api_win_hit_test(
+        &self,
+        app: AppId,
+        x: i32,
+        y: i32,
+    ) -> ApiResult<(WindowId, &'static str)> {
+        self.require_wm(app)?;
+        Ok(match self.compositor.hit_test(x, y, Some(app)) {
+            Some((id, zone)) => (id, zone.as_str()),
+            None => (0, ""),
+        })
+    }
+
+    /// Reserve part of the screen so maximized windows stop short of the taskbar.
+    pub fn api_win_set_work_area(
+        &mut self,
+        app: AppId,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> ApiResult<()> {
+        self.require_wm(app)?;
+        self.compositor.set_work_area(Rect { x, y, w, h });
+        Ok(())
+    }
+
+    /// Ask for a different cursor shape, by `.pointer` entry name.
+    ///
+    /// Reset to `"default"` at the end of every frame, so a shell that stops asking
+    /// stops getting it and a crashed shell cannot leave a resize cursor stuck on.
+    pub fn api_set_cursor(&mut self, app: AppId, name: &str) -> ApiResult<()> {
+        self.require_wm(app)?;
+        self.cursor_shape = name.chars().take(64).collect();
+        Ok(())
+    }
+
     /// The chrome metrics the compositor is using, so the shell's drag policy can line up
     /// with where the title bar is actually drawn.
     pub fn api_chrome_metrics(&self) -> (u32, u32) {
@@ -658,8 +856,31 @@ const fn rospm_binary_name() -> &'static str {
 /// Draw the cursor on top of the composited frame.
 pub fn draw_system_cursor(kernel: &Kernel, fb: &mut FrameBuffer) {
     let (x, y) = kernel.input.mouse_pos();
-    let (fill, outline) = kernel.theme.cursor_colors();
-    draw_cursor(fb, x, y, fill, outline);
+    kernel.cursors.draw(fb, &kernel.cursor_shape, x, y);
+}
+
+/// Replay this frame's direct-to-screen commands over the composited image.
+///
+/// Runs after compositing so the drawing lands on top of the windows, and before the
+/// cursor so nothing can paint over the pointer.
+pub fn apply_screen_commands(kernel: &mut Kernel, fb: &mut FrameBuffer) {
+    let font = kernel.font.clone();
+    let cmds = std::mem::take(&mut kernel.screen_cmds);
+    for cmd in &cmds {
+        match cmd {
+            ScreenCmd::Pixel { x, y, color } => fb.draw_pixel(*x, *y, *color),
+            ScreenCmd::Rect { x, y, w, h, color, filled } => {
+                fb.draw_rect(*x, *y, *w, *h, *color, *filled)
+            }
+            ScreenCmd::Line { x0, y0, x1, y1, color } => fb.draw_line(*x0, *y0, *x1, *y1, *color),
+            ScreenCmd::Text { x, y, text, color } => fb.draw_text(*x, *y, text, *color, &font),
+            ScreenCmd::Sprite { owner, sprite, x, y } => {
+                if let Some(src) = kernel.app(*owner).and_then(|a| a.sprites.get(*sprite as usize)) {
+                    fb.blit(src, *x, *y);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -667,7 +888,7 @@ mod tests {
     use super::*;
     use crate::boot::Paths;
     use crate::config::{SystemConfig, ThemeConfig};
-    use crate::display::{DisplayConfig, Font, WindowFlags};
+    use crate::display::{CursorTheme, DisplayConfig, Font, WindowFlags};
     use crate::manifest::Manifest;
     use crate::registry::Registry;
     use std::path::PathBuf;
@@ -695,6 +916,7 @@ mod tests {
             Registry::new(),
             DisplayConfig::default(),
             Font::builtin(),
+            CursorTheme::builtin(),
             (320, 200),
         );
         Fixture { kernel, root }

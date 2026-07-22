@@ -98,12 +98,19 @@ pub struct ThemeConfig {
     pub title_bar_height: u32,
     pub border_width: u32,
     pub title_active: String,
+    /// Right-hand stop of the title bar fade. Equal to `title_active` means flat.
+    pub title_active_2: String,
     pub title_inactive: String,
+    pub title_inactive_2: String,
     pub title_text_active: String,
     pub title_text_inactive: String,
-    pub border: String,
-    pub close_button: String,
-    pub close_button_glyph: String,
+    /// The face gray, and the four bevel shades drawn around it.
+    pub face: String,
+    pub highlight: String,
+    pub light: String,
+    pub shadow_edge: String,
+    pub dark: String,
+    pub button_glyph: String,
     pub desktop_background: String,
     pub shadow: String,
     /// Shell-facing colors. The core does not use these; it republishes the whole theme
@@ -113,32 +120,54 @@ pub struct ThemeConfig {
     pub panel_text: String,
     pub text: String,
     pub text_muted: String,
+    pub text_disabled: String,
+    /// Sunken fields: list boxes, text areas, the console.
+    pub field: String,
+    pub field_text: String,
+    pub selection: String,
+    pub selection_text: String,
     pub cursor_fill: String,
     pub cursor_outline: String,
+    /// `.pointer` cursor theme, resolved relative to `ui/cursors/`. Empty means the
+    /// built-in arrow, which needs no asset and therefore never fails to load.
+    pub cursor_theme: String,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
+        // The defaults are the Windows 95 system colors, because that is the look the
+        // shipped theme reproduces and a half-themed system reads as broken.
         Self {
-            name: "default".to_owned(),
-            title_bar_height: 12,
-            border_width: 1,
-            title_active: "#305090".to_owned(),
-            title_inactive: "#505058".to_owned(),
+            name: "classic".to_owned(),
+            title_bar_height: 18,
+            border_width: 3,
+            title_active: "#000080".to_owned(),
+            title_active_2: "#1060a8".to_owned(),
+            title_inactive: "#808080".to_owned(),
+            title_inactive_2: "#b0b0b0".to_owned(),
             title_text_active: "#ffffff".to_owned(),
-            title_text_inactive: "#b0b0b8".to_owned(),
-            border: "#181820".to_owned(),
-            close_button: "#c04040".to_owned(),
-            close_button_glyph: "#ffffff".to_owned(),
-            desktop_background: "#182030".to_owned(),
-            shadow: "#50000000".to_owned(),
-            accent: "#4a90d9".to_owned(),
-            panel: "#202832".to_owned(),
-            panel_text: "#e0e0e8".to_owned(),
-            text: "#e0e0e8".to_owned(),
-            text_muted: "#8890a0".to_owned(),
+            title_text_inactive: "#d8d8d8".to_owned(),
+            face: "#c0c0c0".to_owned(),
+            highlight: "#ffffff".to_owned(),
+            light: "#dfdfdf".to_owned(),
+            shadow_edge: "#808080".to_owned(),
+            dark: "#000000".to_owned(),
+            button_glyph: "#000000".to_owned(),
+            desktop_background: "#008080".to_owned(),
+            shadow: "#00000000".to_owned(),
+            accent: "#000080".to_owned(),
+            panel: "#c0c0c0".to_owned(),
+            panel_text: "#000000".to_owned(),
+            text: "#000000".to_owned(),
+            text_muted: "#404040".to_owned(),
+            text_disabled: "#808080".to_owned(),
+            field: "#ffffff".to_owned(),
+            field_text: "#000000".to_owned(),
+            selection: "#000080".to_owned(),
+            selection_text: "#ffffff".to_owned(),
             cursor_fill: "#ffffff".to_owned(),
             cursor_outline: "#000000".to_owned(),
+            cursor_theme: "default".to_owned(),
         }
     }
 }
@@ -163,12 +192,17 @@ impl ThemeConfig {
             title_bar_height: self.title_bar_height.clamp(6, 64),
             border_width: self.border_width.min(8),
             title_active: parse_color(&self.title_active, d.title_active),
+            title_active_2: parse_color(&self.title_active_2, d.title_active_2),
             title_inactive: parse_color(&self.title_inactive, d.title_inactive),
+            title_inactive_2: parse_color(&self.title_inactive_2, d.title_inactive_2),
             title_text_active: parse_color(&self.title_text_active, d.title_text_active),
             title_text_inactive: parse_color(&self.title_text_inactive, d.title_text_inactive),
-            border: parse_color(&self.border, d.border),
-            close_button: parse_color(&self.close_button, d.close_button),
-            close_button_glyph: parse_color(&self.close_button_glyph, d.close_button_glyph),
+            face: parse_color(&self.face, d.face),
+            highlight: parse_color(&self.highlight, d.highlight),
+            light: parse_color(&self.light, d.light),
+            shadow_edge: parse_color(&self.shadow_edge, d.shadow_edge),
+            dark: parse_color(&self.dark, d.dark),
+            button_glyph: parse_color(&self.button_glyph, d.button_glyph),
             desktop_background: parse_color(&self.desktop_background, d.desktop_background),
             shadow: parse_color(&self.shadow, d.shadow),
         }
@@ -182,6 +216,10 @@ impl ThemeConfig {
     }
 
     /// Flattened `key -> value` pairs published into shared memory as `theme.<key>`.
+    ///
+    /// Everything a package could reasonably need to look native is here, because the
+    /// alternative is each package inventing its own gray and the desktop looking like
+    /// five different systems stapled together.
     pub fn as_shared_entries(&self) -> Vec<(String, String)> {
         vec![
             ("name".into(), self.name.clone()),
@@ -190,9 +228,22 @@ impl ThemeConfig {
             ("panel_text".into(), self.panel_text.clone()),
             ("text".into(), self.text.clone()),
             ("text_muted".into(), self.text_muted.clone()),
+            ("text_disabled".into(), self.text_disabled.clone()),
+            ("face".into(), self.face.clone()),
+            ("highlight".into(), self.highlight.clone()),
+            ("light".into(), self.light.clone()),
+            ("shadow_edge".into(), self.shadow_edge.clone()),
+            ("dark".into(), self.dark.clone()),
+            ("field".into(), self.field.clone()),
+            ("field_text".into(), self.field_text.clone()),
+            ("selection".into(), self.selection.clone()),
+            ("selection_text".into(), self.selection_text.clone()),
             ("desktop_background".into(), self.desktop_background.clone()),
             ("title_active".into(), self.title_active.clone()),
+            ("title_active_2".into(), self.title_active_2.clone()),
+            ("title_text_active".into(), self.title_text_active.clone()),
             ("title_bar_height".into(), self.title_bar_height.to_string()),
+            ("border_width".into(), self.border_width.to_string()),
         ]
     }
 }

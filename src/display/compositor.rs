@@ -7,41 +7,86 @@
 
 use crate::runtime::AppId;
 
-use super::window::WindowId;
+use super::window::{HitZone, Rect, WindowId, WindowState};
 use super::{rgb, Font, FrameBuffer, VirtualWindow, WindowFlags};
 
 /// Colors and metrics for window chrome, supplied by `theme.toml`.
+///
+/// The palette is deliberately shaped like a Windows 95 / Motif one -- a face color plus
+/// four bevel shades -- because that is the look the default theme reproduces, and a
+/// beveled frame cannot be drawn from a single border color.
 #[derive(Debug, Clone)]
 pub struct ChromeTheme {
     pub title_bar_height: u32,
     pub border_width: u32,
     pub title_active: u32,
+    /// Second stop of the title bar gradient. Set it equal to `title_active` for the
+    /// flat original look; the default theme uses the later Plus!-style fade.
+    pub title_active_2: u32,
     pub title_inactive: u32,
+    pub title_inactive_2: u32,
     pub title_text_active: u32,
     pub title_text_inactive: u32,
-    pub border: u32,
-    pub close_button: u32,
-    pub close_button_glyph: u32,
+    /// The gray of buttons, frames and panels.
+    pub face: u32,
+    /// Bevel shades, outermost first: white highlight, light, shadow, dark outline.
+    pub highlight: u32,
+    pub light: u32,
+    pub shadow_edge: u32,
+    pub dark: u32,
+    pub button_glyph: u32,
     pub desktop_background: u32,
+    /// Drop shadow under windows. Fully transparent disables it, which is what a strict
+    /// Windows 95 reproduction wants.
     pub shadow: u32,
 }
 
 impl Default for ChromeTheme {
     fn default() -> Self {
         Self {
-            title_bar_height: 12,
-            border_width: 1,
-            title_active: rgb(0x30, 0x50, 0x90),
-            title_inactive: rgb(0x50, 0x50, 0x58),
+            title_bar_height: 18,
+            border_width: 3,
+            title_active: rgb(0x00, 0x00, 0x80),
+            title_active_2: rgb(0x10, 0x60, 0xA8),
+            title_inactive: rgb(0x80, 0x80, 0x80),
+            title_inactive_2: rgb(0xB0, 0xB0, 0xB0),
             title_text_active: rgb(0xFF, 0xFF, 0xFF),
-            title_text_inactive: rgb(0xB0, 0xB0, 0xB8),
-            border: rgb(0x18, 0x18, 0x20),
-            close_button: rgb(0xC0, 0x40, 0x40),
-            close_button_glyph: rgb(0xFF, 0xFF, 0xFF),
-            desktop_background: rgb(0x18, 0x20, 0x30),
-            shadow: 0x5000_0000,
+            title_text_inactive: rgb(0xD8, 0xD8, 0xD8),
+            face: rgb(0xC0, 0xC0, 0xC0),
+            highlight: rgb(0xFF, 0xFF, 0xFF),
+            light: rgb(0xDF, 0xDF, 0xDF),
+            shadow_edge: rgb(0x80, 0x80, 0x80),
+            dark: rgb(0x00, 0x00, 0x00),
+            button_glyph: rgb(0x00, 0x00, 0x00),
+            desktop_background: rgb(0x00, 0x80, 0x80),
+            shadow: 0x0000_0000,
         }
     }
+}
+
+/// Draw the classic two-tone raised or sunken bevel around a rectangle.
+///
+/// `out` is drawn as: outer top-left `a`, outer bottom-right `d`, inner top-left `b`,
+/// inner bottom-right `c`. Swapping the pairs is what turns "raised" into "pressed",
+/// which is the entire visual language of this style of interface.
+pub fn draw_bevel(fb: &mut FrameBuffer, r: Rect, a: u32, b: u32, c: u32, d: u32) {
+    let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
+    if w < 2 || h < 2 {
+        return;
+    }
+    // Outer.
+    fb.draw_line(x, y, x + w - 1, y, a);
+    fb.draw_line(x, y, x, y + h - 1, a);
+    fb.draw_line(x, y + h - 1, x + w - 1, y + h - 1, d);
+    fb.draw_line(x + w - 1, y, x + w - 1, y + h - 1, d);
+    if w < 4 || h < 4 {
+        return;
+    }
+    // Inner.
+    fb.draw_line(x + 1, y + 1, x + w - 2, y + 1, b);
+    fb.draw_line(x + 1, y + 1, x + 1, y + h - 2, b);
+    fb.draw_line(x + 1, y + h - 2, x + w - 2, y + h - 2, c);
+    fb.draw_line(x + w - 2, y + 1, x + w - 2, y + h - 2, c);
 }
 
 pub struct Compositor {
@@ -52,11 +97,23 @@ pub struct Compositor {
     pub theme: ChromeTheme,
     /// Where the next window without an explicit position is placed.
     cascade: i32,
+    /// The rectangle a maximized window fills. The shell narrows it to keep its taskbar
+    /// uncovered; the core only defaults it to the whole screen.
+    work_area: Rect,
+    screen: (u32, u32),
 }
 
 impl Compositor {
     pub fn new(theme: ChromeTheme) -> Self {
-        Self { windows: Vec::new(), next_id: 1, focused: None, theme, cascade: 0 }
+        Self {
+            windows: Vec::new(),
+            next_id: 1,
+            focused: None,
+            theme,
+            cascade: 0,
+            work_area: Rect { x: 0, y: 0, w: 1, h: 1 },
+            screen: (1, 1),
+        }
     }
 
     pub fn create_window(
@@ -95,11 +152,103 @@ impl Compositor {
         id
     }
 
-    /// Keep every `always_on_top` window above every ordinary one, preserving the
-    /// relative order within each layer. Called after anything that reorders windows.
+    /// Keep the three layers -- bottom (wallpaper), ordinary, top (panels) -- in order,
+    /// preserving the relative order within each. Called after anything that reorders.
     fn enforce_layers(&mut self) {
         // `sort_by_key` is stable, so this only moves windows between layers.
-        self.windows.sort_by_key(|w| w.flags.always_on_top);
+        self.windows.sort_by_key(|w| {
+            if w.flags.always_on_bottom {
+                0
+            } else if w.flags.always_on_top {
+                2
+            } else {
+                1
+            }
+        });
+    }
+
+    /// Tell the compositor how big the screen is and how much of it is free for
+    /// maximized windows. Called by the frame loop on every resolution change.
+    pub fn set_screen(&mut self, w: u32, h: u32) {
+        let old = self.screen;
+        let (w, h) = (w.max(1), h.max(1));
+
+        // Keep the shell's insets rather than its absolute rectangle: a taskbar that
+        // reserved 28px at the bottom still wants 28px at the bottom of a taller screen.
+        let right_inset = (old.0 as i32 - (self.work_area.x + self.work_area.w as i32)).max(0);
+        let bottom_inset = (old.1 as i32 - (self.work_area.y + self.work_area.h as i32)).max(0);
+        let left = self.work_area.x.clamp(0, w as i32);
+        let top = self.work_area.y.clamp(0, h as i32);
+
+        self.screen = (w, h);
+        self.work_area = Rect {
+            x: left,
+            y: top,
+            w: (w as i32 - left - right_inset).max(1) as u32,
+            h: (h as i32 - top - bottom_inset).max(1) as u32,
+        };
+        self.reflow_maximized();
+    }
+
+    pub fn work_area(&self) -> Rect {
+        self.work_area
+    }
+
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    pub fn set_work_area(&mut self, rect: Rect) {
+        self.work_area = Rect { w: rect.w.max(1), h: rect.h.max(1), ..rect };
+        self.reflow_maximized();
+    }
+
+    /// Re-fit every maximized window after the work area moved. Without this a taskbar
+    /// that appears after a window was maximized would cover it permanently.
+    fn reflow_maximized(&mut self) {
+        let (bar, border) = (self.theme.title_bar_height, self.theme.border_width);
+        let area = self.work_area;
+        for w in self.windows.iter_mut().filter(|w| w.state == WindowState::Maximized) {
+            // Re-entering the state it is already in is a no-op, so drop to Normal first
+            // without touching `restore`.
+            w.state = WindowState::Normal;
+            let saved = w.restore;
+            w.set_state(WindowState::Maximized, area, bar, border);
+            w.restore = saved;
+        }
+    }
+
+    /// Put a window into a geometry state, using the current work area.
+    pub fn set_state(&mut self, id: WindowId, state: WindowState) -> bool {
+        let (bar, border, area) = (self.theme.title_bar_height, self.theme.border_width, self.work_area);
+        let Some(w) = self.get_mut(id) else { return false };
+        let changed = w.set_state(state, area, bar, border);
+        if changed && state == WindowState::Minimized && self.focused == Some(id) {
+            // Focus has to go somewhere the user can still see.
+            self.focused = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.is_on_screen() && !w.flags.always_on_top)
+                .map(|w| w.id);
+        }
+        changed
+    }
+
+    /// Which part of which window a screen point lands on, skipping one owner's windows
+    /// the same way `window_at_excluding` does.
+    pub fn hit_test(
+        &self,
+        x: i32,
+        y: i32,
+        skip_owner: Option<AppId>,
+    ) -> Option<(WindowId, HitZone)> {
+        let (bar, border) = (self.theme.title_bar_height, self.theme.border_width);
+        self.windows
+            .iter()
+            .rev()
+            .filter(|w| w.is_on_screen() && Some(w.owner) != skip_owner)
+            .find_map(|w| w.hit_zone(x, y, bar, border).map(|zone| (w.id, zone)))
     }
 
     pub fn destroy_window(&mut self, id: WindowId) -> bool {
@@ -196,7 +345,7 @@ impl Compositor {
             .iter()
             .rev()
             .find(|w| {
-                w.flags.visible
+                w.is_on_screen()
                     && Some(w.owner) != skip_owner
                     && w.outer_rect(bar, border).contains(x, y)
             })
@@ -211,7 +360,7 @@ impl Compositor {
     pub fn composite(&self, fb: &mut FrameBuffer, font: &Font) {
         fb.clear(self.theme.desktop_background);
 
-        for window in self.windows.iter().filter(|w| w.flags.visible) {
+        for window in self.windows.iter().filter(|w| w.is_on_screen()) {
             if window.flags.decorated {
                 self.draw_chrome(fb, window, font, self.focused == Some(window.id));
             }
@@ -220,45 +369,116 @@ impl Compositor {
     }
 
     fn draw_chrome(&self, fb: &mut FrameBuffer, w: &VirtualWindow, font: &Font, active: bool) {
-        let (bar_h, border) = (self.theme.title_bar_height, self.theme.border_width);
+        let t = &self.theme;
+        let (bar_h, border) = (t.title_bar_height, t.border_width);
         let outer = w.outer_rect(bar_h, border);
 
-        // A soft drop shadow, offset down-right, sells the stacking order.
-        fb.draw_rect(
-            outer.x + 2,
-            outer.y + 2,
-            outer.w as i32,
-            outer.h as i32,
-            self.theme.shadow,
-            true,
-        );
+        // A drop shadow sells the stacking order in a flat theme. The Windows 95 theme
+        // sets it fully transparent, which skips this entirely.
+        if super::alpha_of(t.shadow) != 0 {
+            fb.draw_rect(outer.x + 2, outer.y + 2, outer.w as i32, outer.h as i32, t.shadow, true);
+        }
 
-        fb.draw_rect(outer.x, outer.y, outer.w as i32, outer.h as i32, self.theme.border, true);
+        // The frame: face-colored, raised.
+        fb.draw_rect(outer.x, outer.y, outer.w as i32, outer.h as i32, t.face, true);
+        draw_bevel(fb, outer, t.highlight, t.light, t.shadow_edge, t.dark);
 
         let bar = w.title_bar_rect(bar_h, border).expect("decorated window has a title bar");
-        let bar_color = if active { self.theme.title_active } else { self.theme.title_inactive };
-        fb.draw_rect(bar.x, bar.y, bar.w as i32, bar.h as i32, bar_color, true);
+        // Inset the bar so the frame's bevel stays visible around it.
+        let bar = Rect {
+            x: bar.x + border as i32,
+            y: bar.y + border as i32,
+            w: bar.w.saturating_sub(border * 2),
+            h: bar.h.saturating_sub(1),
+        };
+        let (from, to) = if active {
+            (t.title_active, t.title_active_2)
+        } else {
+            (t.title_inactive, t.title_inactive_2)
+        };
+        draw_h_gradient(fb, bar, from, to);
 
-        let text_color =
-            if active { self.theme.title_text_active } else { self.theme.title_text_inactive };
-        let text_y = bar.y + (bar_h as i32 - font.cell_height() as i32) / 2;
-        let close = w.close_button_rect(bar_h, border);
+        let text_color = if active { t.title_text_active } else { t.title_text_inactive };
+        let text_y = bar.y + (bar.h as i32 - font.cell_height() as i32) / 2;
+        let (close, maximize, minimize) = w.button_rects(bar_h, border);
+        let leftmost = minimize.or(maximize).or(close);
 
-        // Clip the title so it can never run into the close box.
-        let available = close
+        // Clip the title so it can never run into the buttons.
+        let available = leftmost
             .map(|c| (c.x - bar.x - 4).max(0) as u32)
             .unwrap_or(bar.w)
             .saturating_sub(2);
         let max_chars = (available / font.cell_width().max(1)) as usize;
         let title: String = w.title.chars().take(max_chars).collect();
-        fb.draw_text(bar.x + 2, text_y, &title, text_color, font);
+        fb.draw_text(bar.x + 3, text_y, &title, text_color, font);
 
-        if let Some(c) = close {
-            fb.draw_rect(c.x, c.y, c.w as i32, c.h as i32, self.theme.close_button, true);
-            let gx = c.x + (c.w as i32 - font.cell_width() as i32) / 2;
-            let gy = c.y + (c.h as i32 - font.cell_height() as i32) / 2;
-            fb.draw_text(gx, gy, "x", self.theme.close_button_glyph, font);
+        if let Some(r) = minimize {
+            self.draw_button(fb, r);
+            // A short bar sitting on the button's floor.
+            let y = r.y + r.h as i32 - 5;
+            fb.draw_rect(r.x + 3, y, r.w as i32 - 7, 2, t.button_glyph, true);
         }
+        if let Some(r) = maximize {
+            self.draw_button(fb, r);
+            if w.state == WindowState::Maximized {
+                // "Restore" is two overlapping little windows.
+                self.draw_mini_window(fb, Rect { x: r.x + 4, y: r.y + 2, w: r.w - 7, h: r.h - 7 });
+                self.draw_mini_window(fb, Rect { x: r.x + 2, y: r.y + 5, w: r.w - 7, h: r.h - 7 });
+            } else {
+                self.draw_mini_window(fb, Rect { x: r.x + 2, y: r.y + 2, w: r.w - 5, h: r.h - 5 });
+            }
+        }
+        if let Some(r) = close {
+            self.draw_button(fb, r);
+            // A hand-drawn X: the font's glyph is the wrong weight at this size.
+            let (cx, cy) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+            let arm = (r.w as i32 / 2 - 2).max(2);
+            for d in 0..2 {
+                fb.draw_line(cx - arm + d, cy - arm, cx + arm - 1 + d, cy + arm - 1, t.button_glyph);
+                fb.draw_line(cx + arm - 1 + d, cy - arm, cx - arm + d, cy + arm - 1, t.button_glyph);
+            }
+        }
+    }
+
+    /// A raised face-colored square, the unit every button in this style is built from.
+    fn draw_button(&self, fb: &mut FrameBuffer, r: Rect) {
+        let t = &self.theme;
+        fb.draw_rect(r.x, r.y, r.w as i32, r.h as i32, t.face, true);
+        draw_bevel(fb, r, t.highlight, t.light, t.shadow_edge, t.dark);
+    }
+
+    /// The little title-barred rectangle inside the maximize button.
+    fn draw_mini_window(&self, fb: &mut FrameBuffer, r: Rect) {
+        if r.w < 3 || r.h < 3 {
+            return;
+        }
+        let t = &self.theme;
+        fb.draw_rect(r.x, r.y, r.w as i32, r.h as i32, t.face, true);
+        fb.draw_rect(r.x, r.y, r.w as i32, r.h as i32, t.button_glyph, false);
+        fb.draw_rect(r.x, r.y, r.w as i32, 2, t.button_glyph, true);
+    }
+}
+
+/// Fill a rectangle with a left-to-right fade. Used for title bars; a single call with
+/// `from == to` is the flat case and costs the same.
+pub fn draw_h_gradient(fb: &mut FrameBuffer, r: Rect, from: u32, to: u32) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    if from == to {
+        fb.draw_rect(r.x, r.y, r.w as i32, r.h as i32, from, true);
+        return;
+    }
+    let span = (r.w - 1).max(1) as f32;
+    for col in 0..r.w {
+        let f = col as f32 / span;
+        let ch = |shift: u32| {
+            let a = ((from >> shift) & 0xFF) as f32;
+            let b = ((to >> shift) & 0xFF) as f32;
+            ((a + (b - a) * f).round() as u32).min(255) << shift
+        };
+        let color = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
+        fb.draw_rect(r.x + col as i32, r.y, 1, r.h as i32, color, true);
     }
 }
 

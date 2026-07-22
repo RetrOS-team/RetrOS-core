@@ -34,6 +34,7 @@ fn main() -> Result<()> {
     let config = SystemConfig::load_or_default(&paths.system_toml());
     let theme = ThemeConfig::load_or_default(&paths.theme_toml());
 
+
     let registry = Registry::scan(&paths.packages, &paths.user_packages);
     registry.report_problems();
     if registry.is_empty() {
@@ -56,6 +57,7 @@ fn main() -> Result<()> {
     mixins.configure_display(&mut display);
 
     let font = retros::load_font(&display);
+    let cursors = display::CursorTheme::load_named(&paths.ui, &theme.cursor_theme);
     let (fb_w, fb_h) = match display.resolution {
         Resolution::Fixed { width, height } => (width, height),
         Resolution::Native => (config.window_width, config.window_height),
@@ -68,6 +70,7 @@ fn main() -> Result<()> {
         registry,
         display,
         font,
+        cursors,
         (fb_w, fb_h),
     );
     let mut system = System::new(kernel)?;
@@ -208,8 +211,16 @@ impl RetrOsApp {
             let kernel = self.system.kernel.borrow();
             let font = kernel.font.clone();
             kernel.compositor.composite(&mut self.framebuffer, &font);
+        }
+        {
+            let mut kernel = self.system.kernel.borrow_mut();
+            api::apply_screen_commands(&mut kernel, &mut self.framebuffer);
             api::draw_system_cursor(&kernel, &mut self.framebuffer);
             kernel.display.palette.apply(self.framebuffer.pixels_mut());
+            // The shell re-asks for a shape every frame it wants one, so a crashed or
+            // closed shell cannot leave a resize cursor stuck on the screen.
+            kernel.cursor_shape.clear();
+            kernel.cursor_shape.push_str("default");
         }
 
         self.present_frame();

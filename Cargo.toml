@@ -35,6 +35,10 @@ toml.workspace = true
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# `.pointer` cursor themes are zip archives. `deflate` only: a cursor theme has no
+# business carrying zstd or bzip2 payloads, and each extra codec is a parser exposed to
+# a file the user may have downloaded.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 rand = "0.10"
 
 mlua = { version = "0.12", features = ["lua54", "vendored"], optional = true }

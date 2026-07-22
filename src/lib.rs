@@ -106,11 +106,12 @@ pub fn boot_system(root: &Path) -> Result<System> {
 
     let display = resolve_display_config(&config, &registry, &paths);
     let font = load_font(&display);
+    let cursors = display::CursorTheme::load_named(&paths.ui, &theme.cursor_theme);
     let screen = match display.resolution {
         Resolution::Fixed { width, height } => (width, height),
         Resolution::Native => (config.window_width, config.window_height),
     };
 
-    let kernel = Kernel::new(paths, config, theme, registry, display, font, screen);
+    let kernel = Kernel::new(paths, config, theme, registry, display, font, cursors, screen);
     System::new(kernel)
 }

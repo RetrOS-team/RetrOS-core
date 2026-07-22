@@ -1,6 +1,7 @@
 //! Framebuffer, virtual windows and the software compositor (plans.md §3.1).
 
 pub mod compositor;
+pub mod cursor;
 pub mod font;
 pub mod framebuffer;
 pub mod overlay;
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use retros_mixin_api::DisplayConfigC;
 
 pub use compositor::{draw_cursor, ChromeTheme, Compositor};
+pub use cursor::{Cursor, CursorTheme};
 pub use font::Font;
 pub use framebuffer::FrameBuffer;
 pub use overlay::Overlay;

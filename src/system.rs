@@ -96,6 +96,11 @@ impl System {
                 decorated: window_cfg.decorated && !window_cfg.fullscreen,
                 visible: window_cfg.visible,
                 always_on_top: window_cfg.always_on_top,
+                always_on_bottom: window_cfg.always_on_bottom,
+                // A window nobody can see cannot be un-minimized, and a fullscreen
+                // surface is already as big as it gets.
+                minimizable: window_cfg.minimizable && window_cfg.decorated,
+                maximizable: window_cfg.maximizable && !window_cfg.fullscreen,
             };
 
             let title = kernel

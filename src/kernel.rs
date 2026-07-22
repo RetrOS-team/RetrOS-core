@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use crate::boot::Paths;
 use crate::config::{SystemConfig, ThemeConfig};
 use crate::display::window::WindowId;
-use crate::display::{Compositor, DisplayConfig, Font};
+use crate::display::{Compositor, CursorTheme, DisplayConfig, Font};
 use crate::fs::Sandbox;
 use crate::input::InputState;
 use crate::manifest::Manifest;
@@ -19,6 +19,20 @@ use crate::random::AppRandom;
 use crate::registry::Registry;
 use crate::runtime::{AppId, AppInfo};
 use crate::time::Clock;
+
+/// One deferred drawing operation against the composited screen.
+///
+/// Direct screen drawing cannot happen while an app is ticking: the compositor has not
+/// run yet, so anything written then would be painted over. Apps therefore *record* what
+/// they want, and the frame loop replays it after compositing, in the order recorded.
+#[derive(Debug, Clone)]
+pub enum ScreenCmd {
+    Pixel { x: i32, y: i32, color: u32 },
+    Rect { x: i32, y: i32, w: i32, h: i32, color: u32, filled: bool },
+    Line { x0: i32, y0: i32, x1: i32, y1: i32, color: u32 },
+    Text { x: i32, y: i32, text: String, color: u32 },
+    Sprite { owner: AppId, sprite: crate::runtime::SpriteId, x: i32, y: i32 },
+}
 
 /// A launch requested by an app, carried out by the frame loop between ticks so that an
 /// app is never loaded while its launcher is still on the stack.
@@ -40,11 +54,18 @@ pub struct Kernel {
     pub clock: Clock,
     pub memory: MemoryStore,
     pub font: Font,
+    /// Pointer shapes, from the `.pointer` archive named by the theme.
+    pub cursors: CursorTheme,
     pub display: DisplayConfig,
     /// Current framebuffer size in logical pixels.
     pub screen: (u32, u32),
     /// Set by `exit()`; the frame loop shuts down at the end of the frame.
     pub quit: bool,
+    /// Direct-to-screen drawing recorded this frame, replayed after compositing.
+    pub screen_cmds: Vec<ScreenCmd>,
+    /// Name of the cursor the shell wants shown, e.g. `"default"` or `"resize-se"`.
+    /// Reset to `"default"` every frame so a shell that stops asking stops getting it.
+    pub cursor_shape: String,
 
     apps: BTreeMap<AppId, AppInfo>,
     next_app_id: AppId,
@@ -61,6 +82,7 @@ impl Kernel {
         registry: Registry,
         display: DisplayConfig,
         font: Font,
+        cursors: CursorTheme,
         screen: (u32, u32),
     ) -> Self {
         let compositor = Compositor::new(theme.chrome());
@@ -74,15 +96,19 @@ impl Kernel {
             clock: Clock::new(),
             memory: MemoryStore::new(),
             font,
+            cursors,
             display,
             screen,
             quit: false,
+            screen_cmds: Vec::new(),
+            cursor_shape: "default".to_owned(),
             apps: BTreeMap::new(),
             next_app_id: 1,
             pending_launches: Vec::new(),
             pending_closes: Vec::new(),
         };
         kernel.publish_theme();
+        kernel.compositor.set_screen(screen.0, screen.1);
         kernel
     }
 
@@ -211,6 +237,7 @@ impl Kernel {
     /// Resize the framebuffer and let any fullscreen window follow it.
     pub fn set_screen_size(&mut self, width: u32, height: u32) {
         self.screen = (width.max(1), height.max(1));
+        self.compositor.set_screen(self.screen.0, self.screen.1);
         let fullscreen: Vec<(WindowId, bool)> = self
             .apps
             .values()
@@ -230,7 +257,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display::{DisplayConfig, Font, WindowFlags};
+    use crate::display::{CursorTheme, DisplayConfig, Font, WindowFlags};
     use std::path::PathBuf;
 
     fn kernel() -> Kernel {
@@ -244,6 +271,7 @@ mod tests {
             Registry::new(),
             DisplayConfig::default(),
             Font::builtin(),
+            CursorTheme::builtin(),
             (320, 200),
         )
     }
@@ -283,7 +311,7 @@ mod tests {
     fn the_theme_is_published_into_shared_memory_at_startup() {
         let k = kernel();
         assert!(k.memory.get_shared("theme.accent").is_some());
-        assert_eq!(k.memory.get_shared("theme.name"), Some("default"));
+        assert_eq!(k.memory.get_shared("theme.name"), Some("classic"));
     }
 
     #[test]

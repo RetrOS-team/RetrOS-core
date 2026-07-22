@@ -87,6 +87,16 @@ pub struct Permissions {
     /// Keeps ticking while unfocused or hidden. Without it an app only ticks when it is
     /// the focused window, which is what keeps idle apps free.
     pub background_tick: bool,
+    /// May paint directly onto the composited screen, outside any window.
+    ///
+    /// Not in plans.md §4.2. Needed by anything that draws outside a window frame: a
+    /// wallpaper, an on-screen display, a window manager's drag outline. It cannot read
+    /// the screen back, so it leaks nothing; it can however cover the UI, which is why
+    /// it is opt-in and shown at install time.
+    pub direct_screen: bool,
+    /// May read and write *other* packages' settings (plans.md has no settings system;
+    /// see `settings.rs`). Exactly one package needs this: the settings app.
+    pub settings_write: bool,
     /// May invoke `rospm`, the package manager (plans.md §4.3).
     ///
     /// Not in plans.md §4.2, but §4.3 requires the `console` package to be able to run
@@ -111,6 +121,12 @@ impl Permissions {
         if self.window_manager {
             out.push("window_manager");
         }
+        if self.direct_screen {
+            out.push("direct_screen");
+        }
+        if self.settings_write {
+            out.push("settings_write");
+        }
         if self.package_manager {
             out.push("package_manager");
         }
@@ -133,6 +149,11 @@ pub struct WindowSection {
     /// Float above every ordinary window. Combined with `fullscreen` and a transparent
     /// background this is how the desktop shell paints a taskbar over everything else.
     pub always_on_top: bool,
+    /// Sink below every ordinary window. The wallpaper package uses it, which is why it
+    /// needs no window-manager permission to stay out of the way.
+    pub always_on_bottom: bool,
+    pub minimizable: bool,
+    pub maximizable: bool,
 }
 
 impl Default for WindowSection {
@@ -145,6 +166,9 @@ impl Default for WindowSection {
             visible: true,
             fullscreen: false,
             always_on_top: false,
+            always_on_bottom: false,
+            minimizable: true,
+            maximizable: true,
         }
     }
 }
