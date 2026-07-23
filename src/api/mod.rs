@@ -853,7 +853,7 @@ impl Kernel {
 
         // rpkg may have added or removed a package, so what the launcher and the
         // settings app can see has changed. Nothing else in the process would notice.
-        self.registry = crate::registry::Registry::scan(&self.paths.user_packages);
+        self.registry = crate::registry::Registry::scan_dirs(&self.paths.user_packages, &self.paths.dev_packages);
         self.rescan_entries();
 
         Ok(text)

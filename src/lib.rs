@@ -114,7 +114,7 @@ pub fn boot_system_with_screen(root: &Path, native: Option<(u32, u32)>) -> Resul
 
     let config = SystemConfig::load_or_default(&paths.system_toml());
     let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
-    let registry = Registry::scan(&paths.user_packages);
+    let registry = Registry::scan_dirs(&paths.user_packages, &paths.dev_packages);
     registry.report_problems();
 
     let display = resolve_display_config(&config, &registry, &paths);

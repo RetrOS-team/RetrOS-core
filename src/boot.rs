@@ -22,6 +22,9 @@ pub struct Paths {
     pub user_config: PathBuf,
     pub user_data: PathBuf,
     pub user_packages: PathBuf,
+    /// Gitignored `dev-packages/` at the repo root: packages under active development that
+    /// shadow their installed copies. Empty (or absent) for a normal install.
+    pub dev_packages: PathBuf,
 }
 
 impl Paths {
@@ -34,6 +37,7 @@ impl Paths {
             user_config: user.join("config"),
             user_data: user.join("data"),
             user_packages: user.join("packages"),
+            dev_packages: root.join("dev-packages"),
             user,
             root,
         }

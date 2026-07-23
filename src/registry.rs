@@ -53,14 +53,28 @@ impl Registry {
         Self::default()
     }
 
-    /// Scan `dir` — normally `user/packages/` — for installed packages.
+    /// Scan a single directory — normally `user/packages/` — for installed packages.
     pub fn scan(dir: &Path) -> Self {
         let mut registry = Self::new();
-        registry.scan_dir(dir);
+        registry.scan_dir(dir, false);
         registry
     }
 
-    pub fn scan_dir(&mut self, dir: &Path) {
+    /// Scan the installed packages in `user_dir`, then let a local development directory
+    /// override them. A package in `dev_dir` shadows an installed one with the same id, so
+    /// you can iterate on a package in-tree without uninstalling the released copy; the
+    /// dev directory is gitignored and never shipped.
+    pub fn scan_dirs(user_dir: &Path, dev_dir: &Path) -> Self {
+        let mut registry = Self::new();
+        registry.scan_dir(user_dir, false);
+        registry.scan_dir(dev_dir, true);
+        registry
+    }
+
+    /// Scan `dir`. When `shadow` is set, a package whose id is already known replaces the
+    /// earlier one (the dev-override case); otherwise a duplicate id is a mistake and is
+    /// reported and skipped.
+    pub fn scan_dir(&mut self, dir: &Path, shadow: bool) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             // A missing directory is normal: `user/packages/` may not exist yet.
             return;
@@ -90,10 +104,10 @@ impl Registry {
                         continue;
                     }
                     let id = manifest.id().to_owned();
-                    // Ids are unique. The first directory to claim one wins; a duplicate is
-                    // a mistake (two installs of the same package) and is left untouched
-                    // rather than silently shadowing the first.
-                    if self.packages.contains_key(&id) {
+                    // Ids are unique within a directory. A collision is either a genuine
+                    // duplicate (skip it and say so) or a deliberate dev override (replace
+                    // the installed copy silently).
+                    if self.packages.contains_key(&id) && !shadow {
                         self.problems.push(format!(
                             "{}: another package already claims the id {id:?}; ignoring the duplicate",
                             root.display()
@@ -199,6 +213,31 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(r.contains("console"));
         assert!(r.contains("my-app"));
+    }
+
+    #[test]
+    fn a_dev_package_shadows_the_installed_one_with_the_same_id() {
+        let t = TempDir::new("devshadow");
+        let user = t.0.join("user");
+        let dev = t.0.join("dev");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&dev).unwrap();
+        // Same id "clock" in both; the dev copy carries a distinct version so we can tell
+        // which one won.
+        for (base, version) in [(&user, "1.0.0"), (&dev, "9.9.9")] {
+            let root = base.join("clock");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("package.toml"),
+                format!("[package]\nid = \"clock\"\nkind = \"lua\"\nentry = \"m.lua\"\nversion = \"{version}\"\n"),
+            )
+            .unwrap();
+        }
+        let r = Registry::scan_dirs(&user, &dev);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.get("clock").unwrap().manifest.package.version, "9.9.9");
+        // A silent override, not a duplicate warning.
+        assert!(r.problems().is_empty());
     }
 
     #[test]

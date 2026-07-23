@@ -27,10 +27,6 @@ fn main() -> Result<()> {
     match boot::bootstrap(&paths)? {
         boot::Bootstrap::Created => {
             println!("retros: first run, created {}", paths.user.display());
-            // Nothing ships pre-installed: pull the default packages published under the
-            // `retros-package` topic by the official org (§6). A machine that is offline on
-            // its very first run simply comes up empty, and `rpkg sync` can be run later.
-            boot::fetch_default_packages(&paths);
         }
         boot::Bootstrap::AlreadyPresent => {}
     }
@@ -38,14 +34,18 @@ fn main() -> Result<()> {
     let config = SystemConfig::load_or_default(&paths.system_toml());
     let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
 
-
-    let registry = Registry::scan(&paths.user_packages);
+    // Nothing ships pre-installed. Whenever there are no packages — a fresh install, or a
+    // user/ that was reset — pull the default set published under the `retros-package`
+    // topic by the official org (§6), then rescan. A machine offline at this point simply
+    // comes up empty, and `rpkg sync` can be run later.
+    let mut registry = Registry::scan_dirs(&paths.user_packages, &paths.dev_packages);
+    if registry.is_empty() {
+        boot::fetch_default_packages(&paths);
+        registry = Registry::scan_dirs(&paths.user_packages, &paths.dev_packages);
+    }
     registry.report_problems();
     if registry.is_empty() {
-        eprintln!(
-            "retros: no packages found in {}",
-            paths.user_packages.display()
-        );
+        eprintln!("retros: no packages found in {}", paths.user_packages.display());
         eprintln!("retros: run `rpkg sync` to fetch the default packages, or `rpkg install <id>`");
     }
 
