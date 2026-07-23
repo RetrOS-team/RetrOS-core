@@ -12,7 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "retros"
 path = "src/main.rs"
-# The binary is the only part that opens a window; `rospm` depends on this crate purely
+# The binary is the only part that opens a window; `rpkg` depends on this crate purely
 # for manifest and registry parsing and should not drag winit in.
 required-features = ["window"]
 

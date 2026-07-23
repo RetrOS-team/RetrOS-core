@@ -137,7 +137,7 @@ pub enum AppInstance {
     #[cfg(feature = "wasm")]
     Wasm(wasm_host::WasmApp),
     /// Keeps the enum well-formed when the engine is built with no language hosts at
-    /// all -- which is exactly how `rospm` links it, to parse manifests and nothing
+    /// all -- which is exactly how `rpkg` links it, to parse manifests and nothing
     /// else. `Infallible` is uninhabited, so this variant can never be constructed and
     /// every `match` stays exhaustive without a catch-all that could hide a real gap.
     #[cfg(not(any(feature = "lua", feature = "python", feature = "wasm")))]

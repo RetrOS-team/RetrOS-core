@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 // Only the adapters that translate winit's types into ours need winit. Everything else
-// in this module is plain data, so `rospm` can depend on the engine without a window
+// in this module is plain data, so `rpkg` can depend on the engine without a window
 // stack behind it.
 #[cfg(feature = "window")]
 use winit::event::{ElementState, MouseButton};

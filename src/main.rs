@@ -27,6 +27,10 @@ fn main() -> Result<()> {
     match boot::bootstrap(&paths)? {
         boot::Bootstrap::Created => {
             println!("retros: first run, created {}", paths.user.display());
+            // Nothing ships pre-installed: pull the default packages published under the
+            // `retros-package` topic by the official org (§6). A machine that is offline on
+            // its very first run simply comes up empty, and `rpkg sync` can be run later.
+            boot::fetch_default_packages(&paths);
         }
         boot::Bootstrap::AlreadyPresent => {}
     }
@@ -35,14 +39,14 @@ fn main() -> Result<()> {
     let theme = ThemeConfig::resolve(&paths.user_config, &config.theme);
 
 
-    let registry = Registry::scan(&paths.packages, &paths.user_packages);
+    let registry = Registry::scan(&paths.user_packages);
     registry.report_problems();
     if registry.is_empty() {
         eprintln!(
-            "retros: no packages found in {} or {}",
-            paths.packages.display(),
+            "retros: no packages found in {}",
             paths.user_packages.display()
         );
+        eprintln!("retros: run `rpkg sync` to fetch the default packages, or `rpkg install <id>`");
     }
 
     // Mixins load before anything else: `on_boot` and `configure_display` both run

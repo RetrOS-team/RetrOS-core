@@ -52,10 +52,6 @@ impl Paths {
         self.user_config.join("theme.toml")
     }
 
-    pub fn rosur_sources_toml(&self) -> PathBuf {
-        self.user_config.join("rosur-sources.toml")
-    }
-
     pub fn shared_data(&self) -> PathBuf {
         self.user_data.join("shared")
     }
@@ -95,7 +91,46 @@ pub fn locate_root() -> PathBuf {
 }
 
 fn looks_like_root(dir: &Path) -> bool {
-    dir.join("packages").is_dir() && dir.join("configs").is_dir()
+    // No `packages/` ships any more, so the install is recognised by the two directories
+    // that are always present: the default configs and the shared UI assets.
+    dir.join("configs").is_dir() && dir.join("ui").is_dir()
+}
+
+/// Fetch the default packages on first run by shelling out to `rpkg sync`.
+///
+/// The engine cannot install packages itself — that is `rpkg`'s job, and keeping all of
+/// the git/network handling in one binary means there is exactly one thing to trust with
+/// it. `rpkg` is expected to sit next to the `retros` executable, the same place
+/// [`crate::api::Kernel::api_rpkg`] looks for it. A missing binary or a failed fetch is a
+/// warning, never fatal: the system still boots, just empty.
+pub fn fetch_default_packages(paths: &Paths) {
+    let binary = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(rpkg_binary_name())))
+        .filter(|p| p.exists());
+
+    let Some(binary) = binary else {
+        eprintln!("retros: rpkg was not found next to retros; skipping the first-run package fetch");
+        eprintln!("retros: install rpkg and run `rpkg sync` to get the default packages");
+        return;
+    };
+
+    println!("retros: first run, fetching the default packages with rpkg...");
+    let status = std::process::Command::new(binary)
+        .arg("sync")
+        .arg("--yes")
+        .arg("--root")
+        .arg(&paths.root)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => eprintln!("retros: `rpkg sync` failed; the system will come up without packages"),
+        Err(e) => eprintln!("retros: could not run rpkg: {e}"),
+    }
+}
+
+const fn rpkg_binary_name() -> &'static str {
+    if cfg!(windows) { "rpkg.exe" } else { "rpkg" }
 }
 
 /// Result of the first-run check, so the caller can log something useful.
@@ -156,16 +191,6 @@ pub fn bootstrap(paths: &Paths) -> Result<Bootstrap> {
     let has_themes = std::fs::read_dir(&themes_dir).is_ok_and(|mut d| d.next().is_some());
     if !theme_toml.exists() && !has_themes {
         write_toml(&theme_toml, &ThemeConfig::default())?;
-    }
-    let sources = paths.rosur_sources_toml();
-    if !sources.exists() {
-        std::fs::write(
-            &sources,
-            "# ROSUR sources, added with `rospm repo add <git-url>`.\n\
-             # Each entry is an ordinary git repository containing a package.toml.\n\
-             sources = []\n",
-        )
-        .with_context(|| format!("writing {}", sources.display()))?;
     }
 
     Ok(if first_run { Bootstrap::Created } else { Bootstrap::AlreadyPresent })
@@ -242,7 +267,6 @@ mod tests {
         assert!(paths.system_toml().is_file());
         // With no themes shipped, the fallback single theme file is written instead.
         assert!(paths.theme_toml().is_file());
-        assert!(paths.rosur_sources_toml().is_file());
     }
 
     #[test]
@@ -290,9 +314,10 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_with_packages_and_configs_is_recognised_as_a_root() {
+    fn a_directory_with_configs_and_ui_is_recognised_as_a_root() {
         let (t, _paths) = install_root("detect");
+        std::fs::create_dir_all(t.0.join("ui")).unwrap();
         assert!(looks_like_root(&t.0));
-        assert!(!looks_like_root(&t.0.join("packages")));
+        assert!(!looks_like_root(&t.0.join("configs")));
     }
 }

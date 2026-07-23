@@ -36,7 +36,7 @@ impl LoadedMixin {
     /// # Safety
     ///
     /// Loading arbitrary native code is inherently unsafe; this is the documented,
-    /// user-consented escape hatch. `rospm` warns loudly at install time, and the user
+    /// user-consented escape hatch. `rpkg` warns loudly at install time, and the user
     /// must have listed the mixin in `system.toml` for this to run at all.
     pub fn load(id: &str, path: &Path) -> Result<Self> {
         if !path.exists() {

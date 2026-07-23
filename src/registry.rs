@@ -1,29 +1,20 @@
 //! Package discovery (plans.md §3.7).
 //!
-//! Two directories are scanned in order: bundled `packages/` first, then
-//! `user/packages/`. A user package with the same id as a bundled one **wins**, which is
-//! how someone replaces a default — installing an alternative shell shadows the stock one
-//! without touching anything tracked in git.
+//! Every package lives in `user/packages/<id>/` and is loaded by exactly the same rules,
+//! whether it is one of the defaults fetched on first boot or something the user installed
+//! later. There is no separate "bundled" directory and no special-casing: a package is a
+//! package. Ids are unique — the first directory to claim an id wins and any later
+//! duplicate is reported and ignored, so two repositories can never both answer to `clock`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{Kind, Manifest};
 
-/// Where a package was found. Also drives the `[core]`/`[user]` markers in `rospm list`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// Shipped in `packages/`, tracked in git.
-    Bundled,
-    /// Installed into `user/packages/` at runtime.
-    User,
-}
-
 #[derive(Debug, Clone)]
 pub struct Package {
     pub manifest: Manifest,
     pub root: PathBuf,
-    pub source: Source,
 }
 
 impl Package {
@@ -62,15 +53,14 @@ impl Registry {
         Self::default()
     }
 
-    /// Scan `bundled_dir` then `user_dir`; later scans shadow earlier ones by id.
-    pub fn scan(bundled_dir: &Path, user_dir: &Path) -> Self {
+    /// Scan `dir` — normally `user/packages/` — for installed packages.
+    pub fn scan(dir: &Path) -> Self {
         let mut registry = Self::new();
-        registry.scan_dir(bundled_dir, Source::Bundled);
-        registry.scan_dir(user_dir, Source::User);
+        registry.scan_dir(dir);
         registry
     }
 
-    pub fn scan_dir(&mut self, dir: &Path, source: Source) {
+    pub fn scan_dir(&mut self, dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             // A missing directory is normal: `user/packages/` may not exist yet.
             return;
@@ -100,7 +90,17 @@ impl Registry {
                         continue;
                     }
                     let id = manifest.id().to_owned();
-                    self.packages.insert(id, Package { manifest, root, source });
+                    // Ids are unique. The first directory to claim one wins; a duplicate is
+                    // a mistake (two installs of the same package) and is left untouched
+                    // rather than silently shadowing the first.
+                    if self.packages.contains_key(&id) {
+                        self.problems.push(format!(
+                            "{}: another package already claims the id {id:?}; ignoring the duplicate",
+                            root.display()
+                        ));
+                        continue;
+                    }
+                    self.packages.insert(id, Package { manifest, root });
                 }
                 Err(e) => {
                     // A single broken package must never stop the system from booting.
@@ -170,8 +170,8 @@ mod tests {
             Self(p)
         }
 
-        fn package(&self, dir: &str, id: &str, extra: &str) -> PathBuf {
-            let root = self.0.join(dir).join(id);
+        fn package(&self, id: &str, extra: &str) -> PathBuf {
+            let root = self.0.join(id);
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(
                 root.join("package.toml"),
@@ -191,34 +191,22 @@ mod tests {
     }
 
     #[test]
-    fn scanning_finds_packages_in_both_directories() {
+    fn scanning_finds_every_package_in_the_directory() {
         let t = TempDir::new("both");
-        t.package("packages", "console", "");
-        t.package("user", "my-app", "");
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
+        t.package("console", "");
+        t.package("my-app", "");
+        let r = Registry::scan(&t.0);
         assert_eq!(r.len(), 2);
-        assert_eq!(r.get("console").unwrap().source, Source::Bundled);
-        assert_eq!(r.get("my-app").unwrap().source, Source::User);
-    }
-
-    #[test]
-    fn a_user_package_shadows_a_bundled_one_with_the_same_id() {
-        let t = TempDir::new("shadow");
-        t.package("packages", "desktop-interface", "version = \"1.0.0\"\n");
-        t.package("user", "desktop-interface", "version = \"2.0.0\"\n");
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
-        assert_eq!(r.len(), 1);
-        let p = r.get("desktop-interface").unwrap();
-        assert_eq!(p.source, Source::User);
-        assert_eq!(p.manifest.package.version, "2.0.0");
+        assert!(r.contains("console"));
+        assert!(r.contains("my-app"));
     }
 
     #[test]
     fn directories_without_a_manifest_are_skipped_with_a_warning() {
         let t = TempDir::new("nomanifest");
-        std::fs::create_dir_all(t.0.join("packages/not-a-package")).unwrap();
-        t.package("packages", "real", "");
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
+        std::fs::create_dir_all(t.0.join("not-a-package")).unwrap();
+        t.package("real", "");
+        let r = Registry::scan(&t.0);
         assert_eq!(r.len(), 1);
         assert!(r.problems().iter().any(|p| p.contains("no package.toml")));
     }
@@ -226,11 +214,11 @@ mod tests {
     #[test]
     fn a_broken_manifest_does_not_stop_the_rest_from_loading() {
         let t = TempDir::new("broken");
-        let bad = t.0.join("packages/bad");
+        let bad = t.0.join("bad");
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("package.toml"), "not valid toml {{{").unwrap();
-        t.package("packages", "good", "");
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
+        t.package("good", "");
+        let r = Registry::scan(&t.0);
         assert_eq!(r.len(), 1);
         assert!(r.contains("good"));
         assert_eq!(r.problems().len(), 1);
@@ -239,14 +227,14 @@ mod tests {
     #[test]
     fn a_mismatched_id_and_directory_name_is_rejected() {
         let t = TempDir::new("mismatch");
-        let root = t.0.join("packages/on-disk-name");
+        let root = t.0.join("on-disk-name");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("package.toml"),
             "[package]\nid = \"different-id\"\nkind = \"lua\"\nentry = \"m.lua\"\n",
         )
         .unwrap();
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
+        let r = Registry::scan(&t.0);
         assert!(r.is_empty());
         assert!(r.problems()[0].contains("does not match its directory name"));
     }
@@ -254,7 +242,7 @@ mod tests {
     #[test]
     fn missing_directories_are_not_an_error() {
         let t = TempDir::new("missing");
-        let r = Registry::scan(&t.0.join("nope"), &t.0.join("also-nope"));
+        let r = Registry::scan(&t.0.join("nope"));
         assert!(r.is_empty());
         assert!(r.problems().is_empty());
     }
@@ -262,8 +250,8 @@ mod tests {
     #[test]
     fn only_app_kinds_are_launchable() {
         let t = TempDir::new("kinds");
-        t.package("packages", "an-app", "");
-        let profile = t.0.join("packages/profile-x");
+        t.package("an-app", "");
+        let profile = t.0.join("profile-x");
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(
             profile.join("package.toml"),
@@ -271,7 +259,7 @@ mod tests {
         )
         .unwrap();
 
-        let r = Registry::scan(&t.0.join("packages"), &t.0.join("user"));
+        let r = Registry::scan(&t.0);
         assert_eq!(r.len(), 2);
         assert_eq!(r.app_ids(), vec!["an-app"]);
         assert_eq!(r.by_kind(Kind::Profile).count(), 1);

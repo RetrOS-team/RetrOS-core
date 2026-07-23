@@ -287,12 +287,12 @@ pub fn install(lua: &Lua, app: AppId, kernel: &KernelRef) -> LuaResult<()> {
         )?;
     }
     {
-        // rospm takes a real argv, never a shell string, so there is nothing to quote.
+        // rpkg takes a real argv, never a shell string, so there is nothing to quote.
         let kernel = kernel.clone();
         t.set(
-            "rospm",
+            "rpkg",
             lua.create_function(move |_, args: Vec<String>| {
-                kernel.borrow_mut().api_rospm(app, &args).map_err(to_lua)
+                kernel.borrow_mut().api_rpkg(app, &args).map_err(to_lua)
             })?,
         )?;
     }

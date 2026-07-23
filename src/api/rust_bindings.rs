@@ -774,7 +774,7 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
     )?;
     linker.func_wrap(
         "retros",
-        "rospm",
+        "rpkg",
         |mut caller: Caller<'_, HostCtx>, argv: i32, argv_len: i32, out: i32, cap: i32| -> i32 {
             // argv arrives as newline-separated arguments; still a real argv on the far
             // side, so no shell is involved.
@@ -782,7 +782,7 @@ pub fn install(linker: &mut Linker<HostCtx>) -> Result<()> {
             let args: Vec<String> =
                 joined.lines().filter(|a| !a.is_empty()).map(str::to_owned).collect();
             let app = caller.data().app;
-            let output = match k!(caller).borrow_mut().api_rospm(app, &args) {
+            let output = match k!(caller).borrow_mut().api_rpkg(app, &args) {
                 Ok(text) => text,
                 Err(_) => return ERR,
             };

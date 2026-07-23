@@ -57,7 +57,7 @@ pub struct PackageSection {
     pub entry: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
-    /// Bundled defaults set this; `rospm remove` refuses to touch them.
+    /// The essential default packages set this; `rpkg remove` refuses to touch them.
     #[serde(default)]
     pub core: bool,
 }
@@ -81,7 +81,7 @@ pub struct Permissions {
     ///
     /// Not in plans.md §4.2. It has to exist: §3.1 puts window drag/resize/focus policy
     /// in the `desktop-interface` package rather than the core, and there is no way to
-    /// implement a shell without it. Treated as highly privileged — `rospm` prompts for
+    /// implement a shell without it. Treated as highly privileged — `rpkg` prompts for
     /// it exactly like `shared_fs`.
     pub window_manager: bool,
     /// Keeps ticking while unfocused or hidden. Without it an app only ticks when it is
@@ -122,16 +122,16 @@ pub struct Permissions {
     /// first and refuses anything it does not own -- but it is still the one to think
     /// hardest about, since what happens next is the host's business, not ours.
     pub host_open: bool,
-    /// May invoke `rospm`, the package manager (plans.md §4.3).
+    /// May invoke `rpkg`, the package manager (plans.md §4.3).
     ///
     /// Not in plans.md §4.2, but §4.3 requires the `console` package to be able to run
-    /// `rospm` from inside RetrOS, and a sandboxed app cannot spawn processes. This is
+    /// `rpkg` from inside RetrOS, and a sandboxed app cannot spawn processes. This is
     /// the most privileged permission there is: it can install software.
     pub package_manager: bool,
 }
 
 impl Permissions {
-    /// The ones `rospm` must warn about at install time (§6.4).
+    /// The ones `rpkg` must warn about at install time (§6.4).
     pub fn sensitive(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.shared_fs {

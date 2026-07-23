@@ -807,21 +807,21 @@ impl Kernel {
         self.app(app).map(|i| i.package_id.clone()).unwrap_or_default()
     }
 
-    /// Run `rospm` and return its combined output.
+    /// Run `rpkg` and return its combined output.
     ///
     /// plans.md §4.3 wants the in-RetrOS `console` package to be able to drive the
     /// package manager, and a sandboxed app cannot spawn processes. This is the narrow,
     /// permission-gated hole that allows exactly that and nothing else:
     ///
-    ///   * the executable is always the `rospm` binary sitting next to `retros`, never
+    ///   * the executable is always the `rpkg` binary sitting next to `retros`, never
     ///     something the caller names;
     ///   * arguments are passed as a real argv with no shell involved, so there is no
     ///     quoting or injection surface;
     ///   * it requires `permissions.package_manager`, which only `console` declares.
     ///
-    /// It is still a genuine privilege escalation — `rospm` installs software — so it is
-    /// listed alongside the other sensitive permissions in `rospm`'s install prompt.
-    pub fn api_rospm(&mut self, app: AppId, args: &[String]) -> ApiResult<String> {
+    /// It is still a genuine privilege escalation — `rpkg` installs software — so it is
+    /// listed alongside the other sensitive permissions in `rpkg`'s install prompt.
+    pub fn api_rpkg(&mut self, app: AppId, args: &[String]) -> ApiResult<String> {
         let info = self.app(app).ok_or(ApiError::NoWindow)?;
         if !info.manifest.permissions.package_manager {
             return Err(ApiError::PermissionDenied("package_manager"));
@@ -829,21 +829,21 @@ impl Kernel {
 
         let binary = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(rospm_binary_name())))
+            .and_then(|exe| exe.parent().map(|dir| dir.join(rpkg_binary_name())))
             .filter(|p| p.exists())
             .ok_or_else(|| {
-                ApiError::Other("the rospm binary was not found next to retros".into())
+                ApiError::Other("the rpkg binary was not found next to retros".into())
             })?;
 
         let output = std::process::Command::new(binary)
             .args(args)
             .arg("--root")
             .arg(&self.paths.root)
-            // rospm prompts for confirmation on installs; from inside RetrOS there is no
+            // rpkg prompts for confirmation on installs; from inside RetrOS there is no
             // terminal to answer on, so it must never wait for one.
             .arg("--non-interactive")
             .output()
-            .map_err(|e| ApiError::Other(format!("running rospm: {e}")))?;
+            .map_err(|e| ApiError::Other(format!("running rpkg: {e}")))?;
 
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         let errors = String::from_utf8_lossy(&output.stderr);
@@ -851,9 +851,9 @@ impl Kernel {
             text.push_str(&errors);
         }
 
-        // rospm may have added or removed a package, so what the launcher and the
+        // rpkg may have added or removed a package, so what the launcher and the
         // settings app can see has changed. Nothing else in the process would notice.
-        self.registry = crate::registry::Registry::scan(&self.paths.packages, &self.paths.user_packages);
+        self.registry = crate::registry::Registry::scan(&self.paths.user_packages);
         self.rescan_entries();
 
         Ok(text)
@@ -1541,8 +1541,8 @@ impl Kernel {
     }
 }
 
-const fn rospm_binary_name() -> &'static str {
-    if cfg!(windows) { "rospm.exe" } else { "rospm" }
+const fn rpkg_binary_name() -> &'static str {
+    if cfg!(windows) { "rpkg.exe" } else { "rpkg" }
 }
 
 /// Draw the cursor on top of the composited frame.

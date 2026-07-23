@@ -1,5 +1,10 @@
-//! End-to-end tests that boot the real system against the repository's own `packages/`
-//! directory and tick it, with no window involved.
+//! End-to-end tests that boot the real system against the repository's own default
+//! packages and tick it, with no window involved.
+//!
+//! Nothing ships pre-installed any more: the engine only ever loads `user/packages/`, and
+//! a fresh install fetches its defaults there with `rpkg sync`. The harness stands in for
+//! that step by linking each default package straight into the scratch `user/packages/`,
+//! so the boot path under test is exactly the real one.
 //!
 //! These are the tests that answer "does the thing actually work", as opposed to the
 //! unit tests, which answer "does this function behave".
@@ -16,8 +21,10 @@ fn repo_root() -> PathBuf {
 
 /// Boot against a scratch `user/` so tests never touch a real installation.
 ///
-/// `packages/`, `configs/` and `ui/` are read-only at runtime, so they can be symlinked
-/// straight from the repository instead of copied.
+/// `configs/` and `ui/` are read-only at runtime, so they are symlinked straight from the
+/// repository. The default packages are linked one by one into `user/packages/` — the only
+/// directory the engine loads from — which is where `rpkg sync` would put them on a real
+/// first boot.
 struct Install {
     root: PathBuf,
 }
@@ -29,13 +36,24 @@ impl Install {
         std::fs::create_dir_all(&root).unwrap();
 
         let repo = repo_root();
-        for dir in ["packages", "configs", "ui"] {
+        for dir in ["configs", "ui"] {
             let target = repo.join(dir);
             if target.exists() {
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, root.join(dir)).unwrap();
-                #[cfg(not(unix))]
-                copy_tree(&target, &root.join(dir));
+                link(&target, &root.join(dir));
+            }
+        }
+
+        // Stand in for `rpkg sync`: link each default package into user/packages/.
+        let user_packages = root.join("user").join("packages");
+        std::fs::create_dir_all(&user_packages).unwrap();
+        if let Ok(entries) = std::fs::read_dir(repo.join("packages")) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                // Only real package directories carry a package.toml; skip a README and
+                // anything else that lives alongside them in the repo.
+                if src.join("package.toml").exists() {
+                    link(&src, &user_packages.join(entry.file_name()));
+                }
             }
         }
         Self { root }
@@ -49,6 +67,29 @@ impl Install {
 impl Drop for Install {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Link a read-only tree from the repo into the scratch install: a symlink on unix, a
+/// recursive copy elsewhere. Either way the runtime only reads it.
+fn link(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(from, to).unwrap();
+    #[cfg(not(unix))]
+    copy_tree(from, to);
+}
+
+#[cfg(not(unix))]
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_tree(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
     }
 }
 
